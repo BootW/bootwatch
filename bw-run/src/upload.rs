@@ -25,6 +25,66 @@ pub struct CompleteRunResponse {
     pub status: String,
     pub media_status: String,
     pub proof_review_status: String,
+    #[serde(default)]
+    pub latest_runner_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub update_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LatestRunnerInfo {
+    pub latest_version: String,
+    pub release_tag: String,
+    pub release_url: String,
+    pub releases_url: String,
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw
+        .trim()
+        .strip_prefix("bw-run-")
+        .unwrap_or(raw.trim());
+    let cleaned = cleaned.strip_prefix('v').or_else(|| cleaned.strip_prefix('V')).unwrap_or(cleaned);
+    let mut parts = cleaned.split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next()?.parse::<u64>().ok()?;
+    let pat_raw = parts.next().unwrap_or("0").split('-').next().unwrap_or("0");
+    let pat = pat_raw.parse::<u64>().ok()?;
+    Some((maj, min, pat))
+}
+
+/// Returns true iff `latest` is strictly greater than `current` in semver order.
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver_tuple(current), parse_semver_tuple(latest)) {
+        (Some(c), Some(l)) => l > c,
+        _ => false,
+    }
+}
+
+/// Explicit opt-in update check (`bw-run --check-update`). Never runs automatically.
+pub async fn check_latest_runner(api_url: &str) -> Result<LatestRunnerInfo, String> {
+    let base = api_url.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+
+    let resp = client
+        .get(format!("{}/api/v1/runs/latest-runner", base))
+        .send()
+        .await
+        .map_err(|e| format!("GET /api/v1/runs/latest-runner failed: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GET /api/v1/runs/latest-runner returned HTTP {}",
+            resp.status()
+        ));
+    }
+    resp.json::<LatestRunnerInfo>()
+        .await
+        .map_err(|e| format!("Failed to decode latest-runner JSON: {}", e))
 }
 
 /// Local-first output writer: always writes `./bw-run-out/<run_id>/bootwatch-run-v1.json`
@@ -203,4 +263,19 @@ pub async fn upload_run(
         .json::<CompleteRunResponse>()
         .await
         .map_err(|e| format!("Failed to decode /complete response: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_versions_cleanly() {
+        assert!(is_newer_version("0.1.0", "0.1.1"));
+        assert!(is_newer_version("0.1.1", "v0.1.2"));
+        assert!(is_newer_version("0.1.9", "bw-run-v0.2.0"));
+        assert!(!is_newer_version("0.1.2", "0.1.2"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert!(!is_newer_version("invalid", "0.1.2"));
+    }
 }

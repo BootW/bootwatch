@@ -34,7 +34,10 @@ use crate::telemetry::win_presentmon::{
 };
 use crate::telemetry::win_resources::{query_hardware_inventory, sample_resources};
 use crate::telemetry::FrameSample;
-use crate::upload::{confirm_human_upload, print_human_summary, upload_run, write_local_bundle};
+use crate::upload::{
+    check_latest_runner, confirm_human_upload, is_newer_version, print_human_summary, upload_run,
+    write_local_bundle,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -103,6 +106,10 @@ struct Cli {
     #[arg(long, env = "BOOTWATCH_AGENT_KEY")]
     api_key: Option<String>,
 
+    /// Explicitly check if a newer bw-run release is available (opt-in; never runs automatically)
+    #[arg(long)]
+    check_update: bool,
+
     /// Wrapped command and arguments (wrap/agent mode): `-- <command> [args...]`
     #[arg(last = true)]
     command: Vec<String>,
@@ -162,6 +169,41 @@ fn collect_diag_text(diag_buf: &Arc<Mutex<Vec<String>>>) -> String {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+
+    if cli.check_update {
+        let current = env!("CARGO_PKG_VERSION");
+        match check_latest_runner(&cli.api_url).await {
+            Ok(info) => {
+                let update_available = is_newer_version(current, &info.latest_version);
+                if cli.agent {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "current_version": current,
+                            "latest_version": info.latest_version,
+                            "release_tag": info.release_tag,
+                            "update_available": update_available,
+                            "release_url": info.release_url,
+                        })
+                    );
+                } else if update_available {
+                    println!(
+                        "Update available: bw-run v{} -> v{}",
+                        current, info.latest_version
+                    );
+                    println!("Release:  {}", info.release_url);
+                    println!("Upgrade:  winget upgrade Bootwatch.bw-run  OR  scoop update bw-run");
+                } else {
+                    println!("bw-run v{} is up to date (latest: v{}).", current, info.latest_version);
+                }
+                std::process::exit(0);
+            }
+            Err(err) => {
+                fail_preflight(cli.agent, "update_check_failed", &err);
+            }
+        }
+    }
+
     let launch_mode = if cli.agent {
         "agent"
     } else if cli.watch {
@@ -614,12 +656,37 @@ async fn main() {
     };
 
     let mut uploaded_url: Option<String> = None;
+    let mut latest_runner_version: Option<String> = None;
+    let mut update_available = false;
     if should_upload {
         match upload_run(&cli.api_url, cli.api_key.as_deref(), &mut run, &frame_buffers).await {
             Ok(resp) => {
                 uploaded_url = Some(resp.run_url.clone());
                 if !cli.agent {
                     println!("Uploaded:     {}", resp.run_url);
+                }
+                let current_ver = env!("CARGO_PKG_VERSION");
+                let has_update = resp.update_available
+                    || resp
+                        .latest_runner_version
+                        .as_deref()
+                        .map(|lat| is_newer_version(current_ver, lat))
+                        .unwrap_or(false);
+                latest_runner_version = resp.latest_runner_version.clone();
+                update_available = has_update;
+                if has_update {
+                    let latest_label = resp
+                        .latest_runner_version
+                        .as_deref()
+                        .unwrap_or("newer");
+                    let url = resp
+                        .update_url
+                        .as_deref()
+                        .unwrap_or("https://github.com/BootW/bootwatch/releases");
+                    eprintln!(
+                        "[bw-run] Update available: v{} -> v{} ({}) — or run: winget upgrade Bootwatch.bw-run / scoop update bw-run",
+                        current_ver, latest_label, url
+                    );
                 }
             }
             Err(err) => {
@@ -641,6 +708,8 @@ async fn main() {
             "frame_gen_detected": run.performance.frame_gen_detected,
             "saved_dir": saved_dir.to_string_lossy(),
             "run_url": uploaded_url,
+            "update_available": update_available,
+            "latest_runner_version": latest_runner_version,
         });
         println!("{}", summary);
     }

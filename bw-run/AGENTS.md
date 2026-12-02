@@ -66,6 +66,7 @@ bw-run --agent \
 | `--upload` | — | `false` | Uploads sanitized `bootwatch-run-v1` + cropped frames to `--api-url`. |
 | `--api-url <url>` | `BOOTWATCH_API_URL` | `https://bootwatch.fun` | Bootwatch API origin. |
 | `--api-key <key>` | `BOOTWATCH_AGENT_KEY` | `None` | Optional `bw_agent_...` or `bw_proj_...` key. Sets `trust_tier = "agent_key_verified"`; omitting falls back to anonymous rate-limited upload (5/hour per IP /24). |
+| `--check-update` | — | `false` | Opt-in version check (`GET /api/v1/runs/latest-runner`). Never runs automatically and never overwrites binaries. With `--agent`, prints JSON and exits `0`. |
 | `-- <cmd> [args...]` | — | required unless `--watch` | Command to wrap. **Wrapped CLI args are never recorded or uploaded.** |
 
 ### PresentMon Telemetry Environment Variables (Windows)
@@ -111,7 +112,9 @@ When `--agent` is set, `stdout` emits one single-line JSON summary object:
   "vram_peak_mb": 9420,
   "frame_gen_detected": false,
   "saved_dir": "./bw-run-out/01938c1a-4b2e-7a10-9c3d-8f2a1c000001",
-  "run_url": "https://bootwatch.fun/runs/9f2a1c"
+  "run_url": "https://bootwatch.fun/runs/9f2a1c",
+  "update_available": false,
+  "latest_runner_version": "0.1.2"
 }
 ```
 
