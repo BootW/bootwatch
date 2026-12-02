@@ -19,15 +19,15 @@ use clap::Parser;
 use crate::capture::win_wgc::capture_target_window_client_rect;
 use crate::identity::{resolve_project_identity, IdentityFlags};
 use crate::process::pid_match::{
-    choose_fallback_presenter, program_image_name, zero_frame_diagnosis, UnmatchedPresenter,
-    FALLBACK_GRACE_SEC,
+    choose_fallback_presenter, parse_etw_events_lost, program_image_name, zero_frame_diagnosis,
+    UnmatchedPresenter, FALLBACK_GRACE_SEC,
 };
 use crate::process::watch::WatchSession;
-use crate::process::win_job::{process_started_after, ManagedProcess};
+use crate::process::win_job::{process_is_elevated, process_started_after, ManagedProcess};
 use crate::telemetry::line_decoder::StreamLineDecoder;
 use crate::schema::{
     compute_performance_metrics, downsample_timeseries, new_run_id, now_iso8601, BootwatchRunV1,
-    CapturedFrameMeta, ExecutionMeta, HardwareMeta, MemoryMeta, RunnerMeta, SubmissionMeta,
+    CapturedFrameMeta, ExecutionMeta, HardwareMeta, MemoryMeta, RunDiagnostics, RunnerMeta, SubmissionMeta,
     Timeseries1HzPoint, SCHEMA_VERSION,
 };
 use crate::scrub::{assert_no_leaks, scrub_payload};
@@ -37,6 +37,7 @@ use crate::telemetry::win_presentmon::{
     parse_presentmon_csv_row, parse_presentmon_header, verify_presentmon_binary,
     PRESENTMON_BACKEND_LABEL,
 };
+use crate::telemetry::wgc_frames::{find_presenting_window, window_pid, WgcFrameCounter};
 use crate::telemetry::win_resources::{query_hardware_inventory, sample_resources};
 use crate::telemetry::FrameSample;
 use crate::upload::{
@@ -316,101 +317,109 @@ async fn main() {
     let pm_session_name = format!("bw-run-{}", std::process::id());
     let mut pm_binary: Option<std::path::PathBuf> = None;
 
+    // PresentMon is the preferred frame source but never a hard requirement any more: when it is
+    // missing, rejected, not permitted (no admin / Performance Log Users) or delivers nothing, the
+    // run continues on Windows.Graphics.Capture frame pacing and says so in `diagnostics`.
+    let mut pm_state: &'static str = if cfg!(windows) { "ok" } else { "not_applicable" };
     if cfg!(windows) {
-        let pm_path = match locate_presentmon_binary() {
-            Some(path) => path,
-            None => fail_preflight(
-                cli.agent,
-                "presentmon_not_found",
-                "Intel PresentMon 2.6 binary not found. Place PresentMon-2.6.0-x64.exe (or PresentMon.exe) next to bw-run.exe, or set BW_PRESENTMON_PATH.",
-            ),
-        };
-
-        let ver = match verify_presentmon_binary(&pm_path, None) {
-            Ok(ver) => ver,
-            Err(err) => fail_preflight(
-                cli.agent,
-                "presentmon_signature_rejected",
-                &format!("PresentMon security gate rejected binary: {}", err),
-            ),
-        };
-
-        presentmon_signed = ver.authenticode_valid;
-        pm_binary = Some(ver.path.clone());
-        let mut pm = match Command::new(&ver.path)
-            .args([
-                "--output_stdout",
-                "--stop_existing_session",
-                "--no_console_stats",
-                "--session_name",
-                pm_session_name.as_str(),
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(err) => fail_preflight(
-                cli.agent,
-                "presentmon_spawn_failed",
-                &format!("Failed to launch PresentMon: {}", err),
-            ),
-        };
-
-        if let Some(stdout) = pm.stdout.take() {
-            let sink = Arc::clone(&samples_buf);
-            let diag = Arc::clone(&pm_diag_buf);
-            let seen = Arc::clone(&pm_header_seen);
-            let rows = Arc::clone(&pm_rows_parsed);
-            let mut header: Option<Vec<String>> = None;
-            spawn_line_reader(stdout, move |line| {
-                if header.is_none() {
-                    if is_presentmon_csv_header(&line) {
-                        header = Some(parse_presentmon_header(&line));
-                        seen.store(true, Ordering::SeqCst);
-                    } else {
-                        push_diag(&diag, &line);
-                    }
-                    return;
+        let verified = match locate_presentmon_binary() {
+            None => {
+                pm_state = "not_found";
+                eprintln!("[bw-run] Intel PresentMon 2.6 not found next to bw-run.exe (or BW_PRESENTMON_PATH); measuring frames with Windows.Graphics.Capture instead.");
+                None
+            }
+            Some(path) => match verify_presentmon_binary(&path, None) {
+                Ok(ver) => Some(ver),
+                Err(err) => {
+                    pm_state = "signature_rejected";
+                    eprintln!("[bw-run] PresentMon security gate rejected binary ({}); it will not be run. Measuring frames with Windows.Graphics.Capture instead.", err);
+                    None
                 }
-                if let Some(ref h) = header {
-                    if let Some(sample) = parse_presentmon_csv_row(h, &line) {
-                        rows.fetch_add(1, Ordering::Relaxed);
-                        if let Ok(mut guard) = sink.lock() {
-                            guard.push(sample);
+            },
+        };
+
+        if let Some(ver) = verified {
+            presentmon_signed = ver.authenticode_valid;
+            pm_binary = Some(ver.path.clone());
+            match Command::new(&ver.path)
+                .args([
+                    "--output_stdout",
+                    "--stop_existing_session",
+                    "--no_console_stats",
+                    "--session_name",
+                    pm_session_name.as_str(),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Err(err) => {
+                    pm_state = "spawn_failed";
+                    eprintln!("[bw-run] Failed to launch PresentMon ({}); measuring frames with Windows.Graphics.Capture instead.", err);
+                }
+                Ok(mut pm) => {
+                    if let Some(stdout) = pm.stdout.take() {
+                        let sink = Arc::clone(&samples_buf);
+                        let diag = Arc::clone(&pm_diag_buf);
+                        let seen = Arc::clone(&pm_header_seen);
+                        let rows = Arc::clone(&pm_rows_parsed);
+                        let mut header: Option<Vec<String>> = None;
+                        spawn_line_reader(stdout, move |line| {
+                            if header.is_none() {
+                                if is_presentmon_csv_header(&line) {
+                                    header = Some(parse_presentmon_header(&line));
+                                    seen.store(true, Ordering::SeqCst);
+                                } else {
+                                    push_diag(&diag, &line);
+                                }
+                                return;
+                            }
+                            if let Some(ref h) = header {
+                                if let Some(sample) = parse_presentmon_csv_row(h, &line) {
+                                    rows.fetch_add(1, Ordering::Relaxed);
+                                    if let Ok(mut guard) = sink.lock() {
+                                        guard.push(sample);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    if let Some(stderr) = pm.stderr.take() {
+                        let diag = Arc::clone(&pm_diag_buf);
+                        spawn_line_reader(stderr, move |line| push_diag(&diag, &line));
+                    }
+
+                    // Give the ETW session a moment to start (or to fail) before launching the target.
+                    let preflight_deadline = Instant::now() + Duration::from_millis(1500);
+                    let mut exited = None;
+                    while Instant::now() < preflight_deadline {
+                        if pm_header_seen.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Ok(Some(status)) = pm.try_wait() {
+                            exited = Some(status);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    if exited.is_none() {
+                        if let Ok(Some(status)) = pm.try_wait() {
+                            exited = Some(status);
                         }
                     }
+                    match exited {
+                        Some(status) => {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let diag = collect_diag_text(&pm_diag_buf);
+                            let err = classify_presentmon_startup_error(&diag, status.code());
+                            pm_state = if err.error_code() == "presentmon_etw_access_denied" { "access_denied" } else { "exited_early" };
+                            eprintln!("[bw-run] {} Measuring frames with Windows.Graphics.Capture instead.", err.actionable_message());
+                        }
+                        None => presentmon_child = Some(pm),
+                    }
                 }
-            });
-        }
-
-        if let Some(stderr) = pm.stderr.take() {
-            let diag = Arc::clone(&pm_diag_buf);
-            spawn_line_reader(stderr, move |line| push_diag(&diag, &line));
-        }
-
-        // Preflight gate: confirm PresentMon ETW trace session actually starts before launching the target.
-        let preflight_deadline = Instant::now() + Duration::from_millis(1200);
-        while Instant::now() < preflight_deadline {
-            if pm_header_seen.load(Ordering::SeqCst) {
-                break;
             }
-            if let Ok(Some(status)) = pm.try_wait() {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                let diag = collect_diag_text(&pm_diag_buf);
-                let err = classify_presentmon_startup_error(&diag, status.code());
-                fail_preflight(cli.agent, err.error_code(), &err.actionable_message());
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        if let Ok(Some(status)) = pm.try_wait() {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            let diag = collect_diag_text(&pm_diag_buf);
-            let err = classify_presentmon_startup_error(&diag, status.code());
-            fail_preflight(cli.agent, err.error_code(), &err.actionable_message());
-        }
-
-        presentmon_child = Some(pm);
     }
 
     let mut managed: Option<ManagedProcess> = None;
@@ -460,6 +469,16 @@ async fn main() {
     let mut fallback_pid: Option<u32> = None;
     let mut last_tracked: Vec<u32> = Vec::new();
 
+    let mut pm_target_frames: u64 = 0;
+    let mut wgc: Option<WgcFrameCounter> = None;
+    let mut wgc_state: &'static str = "no_window";
+    let mut wgc_next_try = Duration::ZERO;
+    let mut wgc_error_logged = false;
+    let mut wgc_pending: Vec<f64> = Vec::new();
+    let mut wgc_frames_total: u64 = 0;
+    let mut secs_presentmon: u32 = 0;
+    let mut secs_wgc: u32 = 0;
+
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let elapsed = started.elapsed();
@@ -479,7 +498,7 @@ async fn main() {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
 
-        let mut sec_native: Vec<f64> = Vec::new();
+        let mut pm_sec: Vec<(f64, Option<f64>)> = Vec::new();
         for s in drained {
             let matches_target = if cli.watch {
                 watch_session.observe_presenting_pid(s.pid).is_some()
@@ -501,20 +520,15 @@ async fn main() {
             if present_mode.is_none() && s.present_mode.is_some() {
                 present_mode = s.present_mode.clone();
             }
-            sec_native.push(s.ms_between_presents);
-            observed_native_ms.push(s.ms_between_presents);
-            observed_display_ms.push(s.ms_between_display_change);
-            if sm.phase() == RunPhase::Active {
-                all_native_ms.push(s.ms_between_presents);
-                all_display_ms.push(s.ms_between_display_change);
-            }
+            pm_sec.push((s.ms_between_presents, s.ms_between_display_change));
         }
+        pm_target_frames += pm_sec.len() as u64;
 
         // The wrapped tree never presented (launcher hand-off, broker process, job breakaway):
         // follow the busiest presenter that is the same image or was born after our launch.
         if !cli.watch
             && fallback_pid.is_none()
-            && observed_native_ms.is_empty()
+            && pm_target_frames == 0
             && elapsed.as_secs_f64() >= FALLBACK_GRACE_SEC
         {
             if let Some(pid) = choose_fallback_presenter(
@@ -534,6 +548,83 @@ async fn main() {
                 );
                 fallback_pid = Some(pid);
                 locked_presenting_pid = Some(pid);
+            }
+        }
+
+        // Windows.Graphics.Capture frame pacing on the target's visible window: independent of
+        // ETW, so it still measures when PresentMon is unavailable or records nothing.
+        let wgc_pids: Vec<u32> = if let Some(pid) = fallback_pid.or(if cli.watch { locked_presenting_pid } else { None }) {
+            vec![pid]
+        } else {
+            let mut v: Vec<u32> = tracked_pids.iter().copied().collect();
+            v.sort_unstable();
+            v
+        };
+        let reselect = match wgc.as_ref() {
+            None => wgc_next_try <= elapsed,
+            Some(c) => !c.is_alive() || (elapsed.as_secs() % 3 == 0 && find_presenting_window(&wgc_pids).map_or(false, |h| h != c.hwnd)),
+        };
+        if reselect {
+            if let Some(c) = wgc.as_mut() {
+                // Keep the frames counted so far before switching windows.
+                wgc_pending.extend(c.drain_intervals_ms());
+                wgc_frames_total += c.frames;
+            }
+            wgc = None;
+            match find_presenting_window(&wgc_pids) {
+                None => {
+                    if wgc_state != "attached" {
+                        wgc_state = "no_window";
+                    }
+                }
+                Some(hwnd) => match WgcFrameCounter::start(hwnd) {
+                    Ok(c) => {
+                        wgc_state = "attached";
+                        wgc = Some(c);
+                    }
+                    Err(err) => {
+                        if wgc_state != "attached" {
+                            wgc_state = "failed";
+                        }
+                        if !wgc_error_logged {
+                            eprintln!("[bw-run] Windows.Graphics.Capture unavailable for the target window: {}", err);
+                            wgc_error_logged = true;
+                        }
+                        wgc_next_try = elapsed + Duration::from_secs(5);
+                    }
+                },
+            }
+        }
+        let mut wgc_sec: Vec<f64> = std::mem::take(&mut wgc_pending);
+        if let Some(c) = wgc.as_mut() {
+            wgc_sec.extend(c.drain_intervals_ms());
+        }
+
+        // Per second, PresentMon wins when it saw the target; otherwise use WGC.
+        let mut sec_native: Vec<f64> = Vec::new();
+        let mut sec_display: Vec<Option<f64>> = Vec::new();
+        if !pm_sec.is_empty() {
+            secs_presentmon += 1;
+            for (n, d) in pm_sec {
+                sec_native.push(n);
+                sec_display.push(d);
+            }
+        } else if !wgc_sec.is_empty() {
+            secs_wgc += 1;
+            if locked_presenting_pid.is_none() {
+                locked_presenting_pid = wgc.as_ref().and_then(|c| window_pid(c.hwnd));
+            }
+            for ms in wgc_sec {
+                sec_native.push(ms);
+                sec_display.push(Some(ms));
+            }
+        }
+        for (n, d) in sec_native.iter().zip(sec_display.iter()) {
+            observed_native_ms.push(*n);
+            observed_display_ms.push(*d);
+            if sm.phase() == RunPhase::Active {
+                all_native_ms.push(*n);
+                all_display_ms.push(*d);
             }
         }
 
@@ -663,39 +754,74 @@ async fn main() {
             break;
         }
 
-        // Mid-run PresentMon watchdog: if PresentMon dies before collecting any frames, fail fast with exit 2
-        if observed_native_ms.is_empty() {
-            if let Some(ref mut pm) = presentmon_child {
-                if let Ok(Some(status)) = pm.try_wait() {
-                    if let Some(mut proc) = managed.take() {
-                        let _ = proc.child.kill();
-                    }
-                    tokio::time::sleep(Duration::from_millis(60)).await;
-                    let diag = collect_diag_text(&pm_diag_buf);
-                    let err = classify_presentmon_startup_error(&diag, status.code());
-                    fail_preflight(cli.agent, err.error_code(), &err.actionable_message());
+        // Mid-run PresentMon watchdog: if PresentMon dies, keep measuring with WGC and record why.
+        let mut pm_died = false;
+        if let Some(ref mut pm) = presentmon_child {
+            if let Ok(Some(status)) = pm.try_wait() {
+                pm_died = true;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let diag = collect_diag_text(&pm_diag_buf);
+                let err = classify_presentmon_startup_error(&diag, status.code());
+                if pm_target_frames == 0 {
+                    pm_state = if err.error_code() == "presentmon_etw_access_denied" { "access_denied" } else { "exited_early" };
                 }
+                eprintln!("[bw-run] PresentMon stopped mid-run: {} Continuing with Windows.Graphics.Capture.", err.actionable_message());
             }
+        }
+        if pm_died {
+            presentmon_child = None;
         }
     }
 
     if let Some(mut pm) = presentmon_child {
-        if observed_native_ms.is_empty() {
-            if let Ok(Some(status)) = pm.try_wait() {
-                if let Some(mut proc) = managed.take() {
-                    let _ = proc.child.kill();
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                let diag = collect_diag_text(&pm_diag_buf);
-                let err = classify_presentmon_startup_error(&diag, status.code());
-                fail_preflight(cli.agent, err.error_code(), &err.actionable_message());
-            }
-        }
         stop_presentmon(&mut pm, pm_binary.as_deref(), &pm_session_name);
+    }
+    if let Some(c) = wgc.take() {
+        let mut c = c;
+        let _ = c.drain_intervals_ms();
+        wgc_frames_total += c.frames;
     }
     if let Some(mut proc) = managed {
         let _ = proc.child.kill();
     }
+
+    let pm_rows = pm_rows_parsed.load(Ordering::Relaxed);
+    let pm_header = pm_header_seen.load(Ordering::SeqCst);
+    let pm_diag_text = collect_diag_text(&pm_diag_buf);
+    if pm_state == "ok" && pm_target_frames == 0 {
+        pm_state = if !pm_header {
+            "no_header"
+        } else if pm_rows == 0 {
+            "no_present_events"
+        } else {
+            "no_target_frames"
+        };
+    }
+    let frame_source = match (secs_presentmon > 0, secs_wgc > 0) {
+        (true, true) => "mixed",
+        (true, false) => "presentmon",
+        (false, true) => "wgc",
+        (false, false) => "none",
+    };
+    if pm_state != "ok" && secs_wgc > 0 {
+        eprintln!("[bw-run] PresentMon recorded no frames for the target ({}); frame times come from Windows.Graphics.Capture (displayed frames, capped at the display refresh rate).", pm_state);
+    }
+    let diagnostics = RunDiagnostics {
+        frame_source: frame_source.to_string(),
+        presentmon_state: pm_state.to_string(),
+        presentmon_rows: pm_rows,
+        presentmon_target_frames: pm_target_frames,
+        presentmon_events_lost: parse_etw_events_lost(&pm_diag_text),
+        other_presenters: unmatched_presenters.len().min(u32::MAX as usize) as u32,
+        wgc_state: if secs_presentmon > 0 && secs_wgc == 0 && wgc_state != "attached" { "not_needed".to_string() } else { wgc_state.to_string() },
+        wgc_frames: wgc_frames_total,
+        elevated: process_is_elevated(),
+    };
+    let telemetry_backend = match frame_source {
+        "wgc" => "wgc-window-capture".to_string(),
+        "mixed" => format!("{}+wgc", PRESENTMON_BACKEND_LABEL),
+        _ => PRESENTMON_BACKEND_LABEL.to_string(),
+    };
 
     if cfg!(windows) && observed_native_ms.is_empty() {
         eprintln!(
@@ -707,9 +833,8 @@ async fn main() {
                 &unmatched_presenters,
             )
         );
-        let diag = collect_diag_text(&pm_diag_buf);
-        if !diag.trim().is_empty() {
-            eprintln!("[bw-run] PresentMon output: {}", diag.trim());
+        if !pm_diag_text.trim().is_empty() {
+            eprintln!("[bw-run] PresentMon output: {}", pm_diag_text.trim());
         }
     }
 
@@ -737,8 +862,9 @@ async fn main() {
             version: env!("CARGO_PKG_VERSION").to_string(),
             os_family: os_family_name().to_string(),
             os_version: std::env::consts::OS.to_string(),
-            telemetry_backend: PRESENTMON_BACKEND_LABEL.to_string(),
-            presentmon_signed,
+            telemetry_backend,
+            // Only claim the signed-PresentMon backing when PresentMon actually measured frames.
+            presentmon_signed: presentmon_signed && secs_presentmon > 0,
             launch_mode: launch_mode.to_string(),
         },
         project,
@@ -776,6 +902,7 @@ async fn main() {
             live_code: cli.live_code,
             promote_to_proof_review: cli.promote_proof,
         },
+        diagnostics: Some(diagnostics),
     };
 
     scrub_payload(&mut run);

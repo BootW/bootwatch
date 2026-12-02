@@ -106,9 +106,31 @@ pub fn zero_frame_diagnosis(
     )
 }
 
+/// Parses PresentMon's exit warning "warning: N ETW events were lost." (summed if repeated).
+pub fn parse_etw_events_lost(diag: &str) -> Option<u64> {
+    let mut total: Option<u64> = None;
+    for line in diag.lines() {
+        if let Some(idx) = line.find(" ETW events were lost") {
+            let digits: String = line[..idx].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                total = Some(total.unwrap_or(0) + n);
+            }
+        }
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_presentmon_lost_event_warning() {
+        assert_eq!(parse_etw_events_lost("warning: 28146 ETW events were lost."), Some(28146));
+        assert_eq!(parse_etw_events_lost("PresentMon-2.6.0-x64.exe : warning: 12 ETW events were lost.
+warning: 3 ETW events were lost."), Some(15));
+        assert_eq!(parse_etw_events_lost("all good"), None);
+    }
 
     fn stats(entries: &[(u32, u64, &str)]) -> HashMap<u32, UnmatchedPresenter> {
         entries

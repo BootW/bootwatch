@@ -3,6 +3,7 @@
 `bw-run` is an open-source, MIT-licensed Rust CLI that records OS-level frametime, shader-warmup, and VRAM/RAM telemetry for PC compatibility builds without ever injecting DLLs or hooking game memory/swapchains.
 
 - **Zero DLL Injection:** Captures frametimes strictly via OS-level ETW/telemetry (**Authenticode-verified Intel PresentMon 2.6** on Windows; adapter-ready for MangoHud on Linux and Metal HUD on macOS).
+- **Works without admin:** when PresentMon cannot run (not elevated, not in "Performance Log Users", missing) or records nothing for the title, bw-run measures the target window's displayed frames with **Windows.Graphics.Capture** (`telemetry_backend: wgc-window-capture`, capped at the display refresh rate). Every upload carries a `diagnostics` block that says which frame source was used and why.
 - **Local-First Default:** Always writes `./bw-run-out/<run_id>/bootwatch-run-v1.json` and client-cropped `frame_01..03.webp` locally first. Never touches the network unless `--upload` is passed or the human explicitly confirms `[y/N]`.
 - **Hard Privacy Contract:** Never collects or transmits local file paths (`C:\Users\...`, `/Users/...`, `/home/...`), OS usernames, wrapped CLI arguments, environment variables, installed apps, or HWIDs/MAC addresses.
 - **Zero Packers / Zero Obfuscation:** Deterministic release builds (`cargo build --release --locked`), PDB symbols published alongside binaries, SHA256SUMS + SLSA build provenance.

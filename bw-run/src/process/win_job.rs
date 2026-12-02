@@ -208,3 +208,33 @@ pub fn process_started_after(pid: u32, since: std::time::SystemTime) -> bool {
 pub fn process_started_after(_pid: u32, _since: std::time::SystemTime) -> bool {
     false
 }
+
+/// Whether bw-run itself runs elevated (PresentMon's ETW session needs it, or membership in
+/// "Performance Log Users"). `None` when it cannot be determined.
+#[cfg(windows)]
+pub fn process_is_elevated() -> Option<bool> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok.then_some(elevation.TokenIsElevated != 0)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_is_elevated() -> Option<bool> {
+    None
+}

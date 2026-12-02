@@ -2,6 +2,7 @@ pub mod line_decoder;
 pub mod linux_mangohud;
 pub mod macos_metal;
 pub mod win_presentmon;
+pub mod wgc_frames;
 pub mod win_resources;
 
 #[derive(Debug, Clone)]

@@ -156,6 +156,7 @@ mod tests {
                 live_code: None,
                 promote_to_proof_review: false,
             },
+            diagnostics: None,
         };
 
         scrub_payload(&mut run);

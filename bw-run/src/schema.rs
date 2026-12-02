@@ -20,6 +20,30 @@ pub struct BootwatchRunV1 {
     pub timeseries_1hz: Vec<Timeseries1HzPoint>,
     pub frames: Vec<CapturedFrameMeta>,
     pub submission: SubmissionMeta,
+    /// Why the numbers look the way they do (frame source, capture backend health). No paths,
+    /// names or other identifying data: codes and counts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<RunDiagnostics>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunDiagnostics {
+    /// presentmon | wgc | mixed | none
+    pub frame_source: String,
+    /// ok | not_found | signature_rejected | spawn_failed | access_denied | exited_early |
+    /// no_header | no_present_events | no_target_frames
+    pub presentmon_state: String,
+    pub presentmon_rows: u64,
+    pub presentmon_target_frames: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presentmon_events_lost: Option<u64>,
+    /// Count of other processes PresentMon saw presenting (names are never uploaded).
+    pub other_presenters: u32,
+    /// attached | no_window | failed | not_needed
+    pub wgc_state: String,
+    pub wgc_frames: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
