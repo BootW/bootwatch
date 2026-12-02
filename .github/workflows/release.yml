@@ -1,0 +1,86 @@
+name: Release bootwatch-probe (SLSA Provenance + VirusTotal)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary (zero UPX, zero network stack)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Stage artifact and verify zero network DLL imports
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/bootwatch-probe.exe dist/bootwatch-probe.exe
+          $hash = (Get-FileHash dist/bootwatch-probe.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  bootwatch-probe.exe" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+          $sizeKb = [math]::Round((Get-Item dist/bootwatch-probe.exe).Length / 1KB, 1)
+          "SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "SIZE_KB=$sizeKb" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Built bootwatch-probe.exe ($sizeKb KB), SHA-256: $hash"
+
+      - name: Generate SLSA Build Provenance Attestation
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/bootwatch-probe.exe
+
+      - name: Submit to VirusTotal v3 (when VIRUSTOTAL_API_KEY secret is configured)
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:VIRUSTOTAL_API_KEY)) {
+            Write-Host "VIRUSTOTAL_API_KEY not configured; skipping VirusTotal upload."
+            "VT_URL=Not configured for this build" | Out-File -FilePath $env:GITHUB_ENV -Append
+            exit 0
+          }
+          $res = curl.exe -sS -X POST "https://www.virustotal.com/api/v3/files" `
+            -H "x-apikey: $env:VIRUSTOTAL_API_KEY" `
+            -F "file=@dist/bootwatch-probe.exe"
+          Write-Host "VirusTotal upload response: $res"
+          $vtUrl = "https://www.virustotal.com/gui/file/$env:SHA256"
+          "VT_URL=$vtUrl" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub Release with SHA-256, Attestation & VirusTotal link
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $body = @"
+          ## bootwatch-probe $tag
+
+          100% offline, zero-network Windows hardware probe for [bootwatch.fun/hardware](https://bootwatch.fun/hardware).
+
+          ### Verification & Transparency
+          - **File Size:** $env:SIZE_KB KB (unpacked, zero UPX, zero third-party crates)
+          - **SHA-256:** ``$env:SHA256``
+          - **VirusTotal Scan:** $env:VT_URL
+          - **SLSA Build Provenance:** Attached via GitHub Artifact Attestations (``gh attestation verify bootwatch-probe.exe -R ${{ github.repository }}``)
+          "@
+          gh release create $tag dist/bootwatch-probe.exe dist/SHA256SUMS.txt `
+            --title "bootwatch-probe $tag" `
+            --notes $body

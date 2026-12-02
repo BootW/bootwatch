@@ -1,0 +1,17 @@
+[package]
+name = "bootwatch-probe"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "100% offline, zero-network Windows hardware probe for bootwatch.fun"
+repository = "https://github.com/BootW/bootwatch"
+
+# Zero third-party dependencies for maximum auditability and minimal AV false positives.
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
