@@ -1,0 +1,34 @@
+name: CI bw-run
+
+on:
+  push:
+    branches: ['main']
+    paths:
+      - 'bw-run/**'
+      - '.github/workflows/bw-run-ci.yml'
+  pull_request:
+    paths:
+      - 'bw-run/**'
+      - '.github/workflows/bw-run-ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: bw-run
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests (locked)
+        run: cargo test --locked
+
+      - name: Verify release compilation (locked)
+        run: cargo check --release --locked

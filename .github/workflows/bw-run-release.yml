@@ -1,0 +1,121 @@
+name: Release bw-run (SLSA Provenance + VirusTotal)
+
+on:
+  push:
+    tags:
+      - 'bw-run-v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: bw-run
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run unit test suite
+        run: cargo test --locked
+
+      - name: Deterministic release build (zero UPX / zero packers, PDB preserved)
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/src"
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Stage release artifacts and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\bw-run.exe dist\bw-run-windows-x86_64.exe
+          if (Test-Path target\x86_64-pc-windows-msvc\release\bw_run.pdb) {
+            Copy-Item target\x86_64-pc-windows-msvc\release\bw_run.pdb dist\bw-run-windows-x86_64.pdb
+          }
+          $exeHash = (Get-FileHash dist\bw-run-windows-x86_64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeKb = [math]::Round((Get-Item dist\bw-run-windows-x86_64.exe).Length / 1KB, 1)
+          Get-FileHash dist\bw-run-windows-x86_64.* -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content -Encoding ascii dist\SHA256SUMS.txt
+          "SHA256=$exeHash" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "SIZE_KB=$sizeKb" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Built bw-run-windows-x86_64.exe ($sizeKb KB), SHA-256: $exeHash"
+
+      - name: Optional SignPath Foundation OV Authenticode signing
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: bw-run
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: windows_x86_64
+          github-artifact-id: bw-run-windows-x86_64
+          wait-for-completion: true
+
+      - name: Generate SLSA Build Provenance Attestation
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            bw-run/dist/bw-run-windows-x86_64.exe
+            bw-run/dist/SHA256SUMS.txt
+
+      - name: Submit to VirusTotal v3 (when VIRUSTOTAL_API_KEY secret is configured)
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:VIRUSTOTAL_API_KEY)) {
+            Write-Host "VIRUSTOTAL_API_KEY not configured; skipping VirusTotal upload."
+            "VT_URL=Not configured for this build" | Out-File -FilePath $env:GITHUB_ENV -Append
+            exit 0
+          }
+          $res = curl.exe -sS -X POST "https://www.virustotal.com/api/v3/files" `
+            -H "x-apikey: $env:VIRUSTOTAL_API_KEY" `
+            -F "file=@dist/bw-run-windows-x86_64.exe"
+          Write-Host "VirusTotal upload response: $res"
+          $vtUrl = "https://www.virustotal.com/gui/file/$env:SHA256"
+          "VT_URL=$vtUrl" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bw-run-windows-x86_64
+          path: bw-run/dist/*
+
+      - name: Publish GitHub Release with SHA-256, PDB, Attestation & VirusTotal link
+        if: startsWith(github.ref, 'refs/tags/bw-run-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $body = @"
+          ## bw-run $tag
+
+          Non-invasive OS-level telemetry flight recorder for [bootwatch.fun](https://bootwatch.fun).
+
+          ### Verification & Transparency
+          - **Zero DLL Injection:** Captures frametimes via Authenticode-verified Intel PresentMon 2.6 ETW telemetry only.
+          - **File Size:** $env:SIZE_KB KB (unpacked, zero UPX, PDB symbols published alongside)
+          - **SHA-256:** ``$env:SHA256``
+          - **VirusTotal Scan:** $env:VT_URL
+          - **SLSA Build Provenance:** Attached via GitHub Artifact Attestations (``gh attestation verify bw-run-windows-x86_64.exe -R ${{ github.repository }}``)
+          "@
+          $files = @("dist/bw-run-windows-x86_64.exe", "dist/SHA256SUMS.txt")
+          if (Test-Path "dist/bw-run-windows-x86_64.pdb") {
+            $files += "dist/bw-run-windows-x86_64.pdb"
+          }
+          gh release create $tag @files `
+            --title "bw-run $tag" `
+            --notes $body

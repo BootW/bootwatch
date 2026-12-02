@@ -1,0 +1,23 @@
+PackageIdentifier: Bootwatch.bw-run
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Bootwatch
+PublisherUrl: https://bootwatch.fun
+PackageName: bw-run
+PackageUrl: https://github.com/BootW/bootwatch
+License: MIT
+ShortDescription: Non-invasive OS-level telemetry flight recorder for Bootwatch (bootwatch.fun).
+Tags:
+  - telemetry
+  - benchmark
+  - presentmon
+  - bootwatch
+Installers:
+  - Architecture: x64
+    InstallerType: portable
+    InstallerUrl: https://github.com/BootW/bootwatch/releases/download/bw-run-v0.1.0/bw-run-windows-x86_64.exe
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS
+    Commands:
+      - bw-run
+ManifestType: singleton
+ManifestVersion: 1.6.0

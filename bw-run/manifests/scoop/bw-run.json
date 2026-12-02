@@ -1,0 +1,23 @@
+{
+  "version": "0.1.0",
+  "description": "Non-invasive OS-level telemetry flight recorder for Bootwatch (bootwatch.fun)",
+  "homepage": "https://bootwatch.fun",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/BootW/bootwatch/releases/download/bw-run-v0.1.0/bw-run-windows-x86_64.exe#/bw-run.exe",
+      "hash": "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS"
+    }
+  },
+  "bin": "bw-run.exe",
+  "checkver": {
+    "github": "https://github.com/BootW/bootwatch"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/BootW/bootwatch/releases/download/bw-run-v$version/bw-run-windows-x86_64.exe#/bw-run.exe"
+      }
+    }
+  }
+}

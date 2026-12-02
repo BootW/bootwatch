@@ -28,3 +28,19 @@ Binary output: `target\release\bootwatch-probe.exe`
 
 ## Open-Source Code Signing Note
 Official release binaries include GitHub SLSA Build Provenance (`actions/attest@v4`), `SHA256SUMS.txt`, and VirusTotal v3 scan links. Once this repository is published publicly, we plan to apply for free open-source Authenticode signing via the [SignPath Foundation](https://signpath.org/) to eliminate Windows SmartScreen warnings completely.
+
+---
+
+## `bw-run` — Non-Invasive Telemetry Flight Recorder
+
+This repository also hosts [`bw-run`](./bw-run/), the MIT-licensed Rust CLI flight recorder for [bootwatch.fun](https://bootwatch.fun).
+
+- **Zero DLL Injection:** Captures frametimes via Authenticode-verified Intel PresentMon 2.6 ETW telemetry (with adapter stubs for Linux MangoHud and macOS Metal HUD).
+- **Local-First & Privacy-Scrubbed:** Writes `./bw-run-out/<run_id>/bootwatch-run-v1.json` and client-cropped `.webp` frames locally first, strips local paths/usernames/CLI args/HWIDs, and never uploads without `--upload` or explicit `[y/N]` confirmation.
+- **Build & Test:**
+  ```powershell
+  cd bw-run
+  cargo test --locked
+  cargo build --release --locked
+  ```
+- See [`bw-run/README.md`](./bw-run/README.md) for usage modes, audit guide (`src/scrub.rs`, `src/telemetry/win_presentmon.rs`), and winget/scoop manifests.

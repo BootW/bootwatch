@@ -1,0 +1,528 @@
+mod capture;
+mod identity;
+mod process;
+mod schema;
+mod scrub;
+mod state_machine;
+mod telemetry;
+mod upload;
+
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+
+use crate::capture::win_wgc::capture_target_window_client_rect;
+use crate::identity::{resolve_project_identity, IdentityFlags};
+use crate::process::watch::WatchSession;
+use crate::process::win_job::ManagedProcess;
+use crate::schema::{
+    compute_performance_metrics, downsample_timeseries, new_run_id, now_iso8601, BootwatchRunV1,
+    CapturedFrameMeta, ExecutionMeta, HardwareMeta, MemoryMeta, RunnerMeta, SubmissionMeta,
+    Timeseries1HzPoint, SCHEMA_VERSION,
+};
+use crate::scrub::{assert_no_leaks, scrub_payload};
+use crate::state_machine::{classify_crash, RunPhase, RunStateMachine};
+use crate::telemetry::win_presentmon::{
+    locate_presentmon_binary, parse_presentmon_csv_row, parse_presentmon_header,
+    verify_presentmon_binary, PRESENTMON_BACKEND_LABEL,
+};
+use crate::telemetry::win_resources::{query_hardware_inventory, sample_resources};
+use crate::telemetry::FrameSample;
+use crate::upload::{confirm_human_upload, print_human_summary, upload_run, write_local_bundle};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "bw-run",
+    version,
+    about = "Bootwatch non-invasive OS-level telemetry flight recorder (zero DLL injection)"
+)]
+struct Cli {
+    /// Passively watch for a newly spawned 3D-presenting process (for GUI launchers / IDE F5)
+    #[arg(long)]
+    watch: bool,
+
+    /// Agent/CI mode: zero prompts, single compact JSON line on stdout, deterministic exit codes (0/10/11/12/13)
+    #[arg(long)]
+    agent: bool,
+
+    /// Target Bootwatch project slug (e.g. shadps4)
+    #[arg(long)]
+    project: Option<String>,
+
+    /// Mark build as private / off-GitHub
+    #[arg(long)]
+    private: bool,
+
+    /// Optional build label (e.g. "vk-bvh-v4")
+    #[arg(long)]
+    build: Option<String>,
+
+    /// Target console profile: xsx | xss | ps5 | ps5_pro
+    #[arg(long, default_value = "ps5")]
+    console: String,
+
+    /// Optional claimed stage (opens | menus | loads_map | playable | smooth_60)
+    #[arg(long)]
+    stage: Option<String>,
+
+    /// Optional tester handle
+    #[arg(long)]
+    handle: Option<String>,
+
+    /// Optional Bootwatch live verification code (BW-XXXX)
+    #[arg(long)]
+    live_code: Option<String>,
+
+    /// Also enqueue completed run + frames for official human proof review
+    #[arg(long)]
+    promote_proof: bool,
+
+    /// Active measurement window once warmup finishes (e.g. 60s, 2m)
+    #[arg(long, default_value = "60s")]
+    active_duration: String,
+
+    /// Maximum total runtime including shader warmup (e.g. 15m)
+    #[arg(long, default_value = "15m")]
+    max_total: String,
+
+    /// Upload sanitized telemetry automatically without interactive prompt
+    #[arg(long)]
+    upload: bool,
+
+    /// Bootwatch API base URL
+    #[arg(long, env = "BOOTWATCH_API_URL", default_value = "https://bootwatch.fun")]
+    api_url: String,
+
+    /// Optional Bootwatch agent/project API key
+    #[arg(long, env = "BOOTWATCH_AGENT_KEY")]
+    api_key: Option<String>,
+
+    /// Wrapped command and arguments (wrap/agent mode): `-- <command> [args...]`
+    #[arg(last = true)]
+    command: Vec<String>,
+}
+
+fn parse_duration_arg(raw: &str, default_secs: u64) -> Duration {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(m) = s.strip_suffix('m') {
+        if let Ok(n) = m.parse::<u64>() {
+            return Duration::from_secs(n.saturating_mul(60).max(5));
+        }
+    }
+    if let Some(sec) = s.strip_suffix('s') {
+        if let Ok(n) = sec.parse::<u64>() {
+            return Duration::from_secs(n.max(5));
+        }
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return Duration::from_secs(n.max(5));
+    }
+    Duration::from_secs(default_secs)
+}
+
+fn os_family_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let launch_mode = if cli.agent {
+        "agent"
+    } else if cli.watch {
+        "watch"
+    } else {
+        "wrap"
+    };
+
+    if !cli.watch && cli.command.is_empty() {
+        eprintln!("Usage: bw-run [flags] -- <command> [args...]  OR  bw-run --watch [flags]");
+        std::process::exit(2);
+    }
+
+    let active_limit = parse_duration_arg(&cli.active_duration, 60);
+    let max_total_limit = parse_duration_arg(&cli.max_total, 900);
+
+    let project = resolve_project_identity(&IdentityFlags {
+        project: cli.project.clone(),
+        private: cli.private,
+        build: cli.build.clone(),
+        console: Some(cli.console.clone()),
+        interactive: !cli.agent,
+        api_url: cli.api_url.clone(),
+    })
+    .await;
+
+    let hw = query_hardware_inventory();
+
+    // Locate & strictly verify signed Intel PresentMon 2.6 before spawning (Windows)
+    let mut presentmon_signed = false;
+    let mut presentmon_child: Option<std::process::Child> = None;
+    let samples_buf: Arc<Mutex<Vec<FrameSample>>> = Arc::new(Mutex::new(Vec::new()));
+
+    if cfg!(windows) {
+        if let Some(pm_path) = locate_presentmon_binary() {
+            match verify_presentmon_binary(&pm_path, None) {
+                Ok(ver) => {
+                    presentmon_signed = ver.authenticode_valid;
+                    if let Ok(mut pm) = Command::new(&ver.path)
+                        .args(["--output_stdout", "--stop_existing_session", "--no_console_stats"])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        if let Some(stdout) = pm.stdout.take() {
+                            let sink = Arc::clone(&samples_buf);
+                            std::thread::spawn(move || {
+                                let reader = BufReader::new(stdout);
+                                let mut header: Option<Vec<String>> = None;
+                                for line in reader.lines().map_while(Result::ok) {
+                                    if header.is_none() {
+                                        header = Some(parse_presentmon_header(&line));
+                                        continue;
+                                    }
+                                    if let Some(ref h) = header {
+                                        if let Some(sample) = parse_presentmon_csv_row(h, &line) {
+                                            if let Ok(mut guard) = sink.lock() {
+                                                guard.push(sample);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        presentmon_child = Some(pm);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[bw-run] PresentMon security gate rejected binary: {}", err);
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
+
+    let mut managed: Option<ManagedProcess> = None;
+    if !cli.watch {
+        let prog = &cli.command[0];
+        let args = &cli.command[1..];
+        match ManagedProcess::spawn(prog, args) {
+            Ok(proc) => managed = Some(proc),
+            Err(err) => {
+                eprintln!("[bw-run] {}", err);
+                std::process::exit(10);
+            }
+        }
+    }
+
+    let mut watch_session = WatchSession::new(Vec::<u32>::new());
+    let mut sm = RunStateMachine::new();
+    sm.on_process_spawned();
+
+    let started = Instant::now();
+    let mut active_started: Option<Instant> = None;
+    let mut timed_out = false;
+    let mut exit_code: Option<i64> = None;
+
+    let mut all_native_ms: Vec<f64> = Vec::new();
+    let mut all_display_ms: Vec<Option<f64>> = Vec::new();
+    let mut graphics_api: Option<String> = None;
+    let mut present_mode: Option<String> = None;
+    let mut resolution: Option<String> = None;
+    let mut timeseries: Vec<Timeseries1HzPoint> = Vec::new();
+    let mut vram_peak_mb: u32 = 0;
+    let mut ram_peak_mb: u32 = 0;
+    let mut last_ram_pct: f64 = 0.0;
+    let mut last_vram_pct: f64 = 0.0;
+
+    let mut frame_metas: Vec<CapturedFrameMeta> = Vec::new();
+    let mut frame_buffers: Vec<Vec<u8>> = Vec::new();
+    let mut captured_milestones = [false; 3]; // t+15s, midpoint, end
+
+    let mut locked_presenting_pid: Option<u32> = managed.as_ref().map(|m| m.root_pid);
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let elapsed = started.elapsed();
+
+        let tracked_pids: HashSet<u32> = managed
+            .as_ref()
+            .map(|m| m.tracked_pids().into_iter().collect())
+            .unwrap_or_default();
+
+        // Drain 1 second of PresentMon samples
+        let drained: Vec<FrameSample> = samples_buf
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+
+        let mut sec_native: Vec<f64> = Vec::new();
+        for s in drained {
+            let matches_target = if cli.watch {
+                watch_session.observe_presenting_pid(s.pid).is_some()
+            } else {
+                tracked_pids.contains(&s.pid)
+            };
+            if !matches_target {
+                continue;
+            }
+            locked_presenting_pid = Some(s.pid);
+            if graphics_api.is_none() && s.runtime.is_some() {
+                graphics_api = s.runtime.clone();
+            }
+            if present_mode.is_none() && s.present_mode.is_some() {
+                present_mode = s.present_mode.clone();
+            }
+            sec_native.push(s.ms_between_presents);
+            if sm.phase() == RunPhase::Active {
+                all_native_ms.push(s.ms_between_presents);
+                all_display_ms.push(s.ms_between_display_change);
+            }
+        }
+
+        let res_snap = sample_resources(hw.vram_total_mb, hw.ram_total_mb);
+        vram_peak_mb = vram_peak_mb.max(res_snap.vram_used_mb);
+        ram_peak_mb = ram_peak_mb.max(res_snap.ram_used_mb);
+        if res_snap.ram_total_mb > 0 {
+            last_ram_pct = (res_snap.ram_used_mb as f64 / res_snap.ram_total_mb as f64) * 100.0;
+        }
+        if res_snap.vram_total_mb > 0 {
+            last_vram_pct = (res_snap.vram_used_mb as f64 / res_snap.vram_total_mb as f64) * 100.0;
+        }
+
+        let sec_fps = if sec_native.is_empty() {
+            0.0
+        } else {
+            let avg_ms = sec_native.iter().sum::<f64>() / sec_native.len() as f64;
+            1000.0 / avg_ms.max(0.1)
+        };
+
+        let mut initial_capture_non_blank: Option<bool> = None;
+        if sm.phase() == RunPhase::Warmup && sec_fps >= 2.0 {
+            if let Some(pid) = locked_presenting_pid {
+                if let Ok(cap) = capture_target_window_client_rect(pid) {
+                    resolution = Some(format!("{}x{}", cap.analysis.width, cap.analysis.height));
+                    let non_blank = !cap.analysis.blank_flagged;
+                    initial_capture_non_blank = Some(non_blank);
+                    if frame_metas.len() < 3 {
+                        let idx = frame_metas.len() as u8;
+                        frame_metas.push(CapturedFrameMeta {
+                            index: idx,
+                            active_sec: 0.0,
+                            width: cap.analysis.width,
+                            height: cap.analysis.height,
+                            sha256: cap.analysis.sha256,
+                            entropy: cap.analysis.entropy,
+                            dominant_color_ratio: cap.analysis.dominant_color_ratio,
+                            blank_flagged: cap.analysis.blank_flagged,
+                            staging_object_key: None,
+                        });
+                        frame_buffers.push(cap.webp_bytes);
+                    }
+                }
+            }
+        }
+
+        let prev_phase = sm.phase();
+        sm.on_second_tick(elapsed.as_secs_f64(), sec_fps, initial_capture_non_blank);
+        if prev_phase == RunPhase::Warmup && sm.phase() == RunPhase::Active {
+            active_started = Some(Instant::now());
+        }
+
+        if let Some(act_start) = active_started {
+            let act_sec = act_start.elapsed().as_secs_f64();
+            let mut sorted_sec = sec_native.clone();
+            sorted_sec.sort_by(|a, b| a.total_cmp(b));
+            let ft_p99 = crate::schema::percentile_sorted(&sorted_sec, 0.99);
+            timeseries.push(Timeseries1HzPoint {
+                t: act_sec.round() as u32,
+                fps: (sec_fps * 10.0).round() / 10.0,
+                ft_p99: (ft_p99 * 100.0).round() / 100.0,
+                vram_mb: res_snap.vram_used_mb,
+                ram_mb: res_snap.ram_used_mb,
+            });
+
+            // Capture up to 3 client-cropped frames at t+15s, midpoint, and end of active window
+            let targets = [
+                15.0_f64.min(active_limit.as_secs_f64() * 0.25),
+                active_limit.as_secs_f64() * 0.5,
+                (active_limit.as_secs_f64() - 2.0).max(5.0),
+            ];
+            for (slot_i, target_t) in targets.iter().enumerate() {
+                if !captured_milestones[slot_i] && act_sec >= *target_t && frame_metas.len() < 3 {
+                    captured_milestones[slot_i] = true;
+                    if let Some(pid) = locked_presenting_pid {
+                        if let Ok(cap) = capture_target_window_client_rect(pid) {
+                            sm.record_frame_capture(!cap.analysis.blank_flagged);
+                            let idx = frame_metas.len() as u8;
+                            frame_metas.push(CapturedFrameMeta {
+                                index: idx,
+                                active_sec: (act_sec * 10.0).round() / 10.0,
+                                width: cap.analysis.width,
+                                height: cap.analysis.height,
+                                sha256: cap.analysis.sha256,
+                                entropy: cap.analysis.entropy,
+                                dominant_color_ratio: cap.analysis.dominant_color_ratio,
+                                blank_flagged: cap.analysis.blank_flagged,
+                                staging_object_key: None,
+                            });
+                            frame_buffers.push(cap.webp_bytes);
+                        }
+                    }
+                }
+            }
+
+            if act_start.elapsed() >= active_limit {
+                timed_out = true;
+                sm.on_timeout();
+                break;
+            }
+        }
+
+        // Check if wrapped process exited
+        if let Some(ref mut proc) = managed {
+            if let Ok(Some(status)) = proc.child.try_wait() {
+                exit_code = status.code().map(|c| c as i64);
+                sm.on_process_exit(exit_code);
+                break;
+            }
+        }
+
+        if elapsed >= max_total_limit {
+            timed_out = true;
+            sm.on_timeout();
+            break;
+        }
+    }
+
+    if let Some(mut pm) = presentmon_child {
+        let _ = pm.kill();
+    }
+    if let Some(mut proc) = managed {
+        let _ = proc.child.kill();
+    }
+
+    let total_duration_sec = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    let active_duration_sec = active_started.map(|a| (a.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+    let perf = compute_performance_metrics(&all_native_ms, &all_display_ms);
+    let crash_class = classify_crash(exit_code, timed_out, last_ram_pct, last_vram_pct);
+    let vram_budget_exceeded = hw.vram_total_mb > 0 && vram_peak_mb >= ((hw.vram_total_mb as f64) * 0.96) as u32;
+
+    let mut run = BootwatchRunV1 {
+        schema_version: SCHEMA_VERSION.to_string(),
+        run_id: new_run_id(),
+        captured_at: now_iso8601(),
+        runner: RunnerMeta {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            os_family: os_family_name().to_string(),
+            os_version: std::env::consts::OS.to_string(),
+            telemetry_backend: PRESENTMON_BACKEND_LABEL.to_string(),
+            presentmon_signed,
+            launch_mode: launch_mode.to_string(),
+        },
+        project,
+        hardware: HardwareMeta {
+            gpu_name: hw.gpu_name,
+            gpu_vendor: hw.gpu_vendor,
+            vram_total_mb: hw.vram_total_mb,
+            ram_total_mb: hw.ram_total_mb,
+            driver_version: hw.driver_version,
+            cpu_name: hw.cpu_name,
+            cpu_threads: Some(hw.cpu_threads),
+        },
+        execution: ExecutionMeta {
+            outcome: sm.phase().as_outcome_str().to_string(),
+            exit_code,
+            crash_class: Some(crash_class.to_string()),
+            graphics_api,
+            resolution,
+            present_mode,
+            shader_warmup_sec: sm.shader_warmup_sec(),
+            active_duration_sec,
+            total_duration_sec: Some(total_duration_sec),
+        },
+        performance: perf,
+        memory: MemoryMeta {
+            vram_peak_mb: if vram_peak_mb > 0 { Some(vram_peak_mb) } else { None },
+            vram_budget_exceeded,
+            ram_peak_mb: if ram_peak_mb > 0 { Some(ram_peak_mb) } else { None },
+        },
+        timeseries_1hz: downsample_timeseries(&timeseries),
+        frames: frame_metas,
+        submission: SubmissionMeta {
+            tester_handle: cli.handle,
+            stage_claimed: cli.stage,
+            live_code: cli.live_code,
+            promote_to_proof_review: cli.promote_proof,
+        },
+    };
+
+    scrub_payload(&mut run);
+    if let Ok(serialized) = serde_json::to_string(&run) {
+        if let Err(err) = assert_no_leaks(&serialized) {
+            eprintln!("[bw-run] {}", err);
+            std::process::exit(2);
+        }
+    }
+
+    let saved_dir = match write_local_bundle(&run, &frame_buffers) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("[bw-run] {}", err);
+            std::process::exit(2);
+        }
+    };
+
+    let should_upload = if cli.upload {
+        true
+    } else if cli.agent {
+        false
+    } else {
+        print_human_summary(&run, &saved_dir);
+        confirm_human_upload(frame_buffers.len(), &cli.api_url)
+    };
+
+    let mut uploaded_url: Option<String> = None;
+    if should_upload {
+        match upload_run(&cli.api_url, cli.api_key.as_deref(), &mut run, &frame_buffers).await {
+            Ok(resp) => {
+                uploaded_url = Some(resp.run_url.clone());
+                if !cli.agent {
+                    println!("Uploaded:     {}", resp.run_url);
+                }
+            }
+            Err(err) => {
+                eprintln!("[bw-run] Upload failed (local bundle preserved): {}", err);
+            }
+        }
+    }
+
+    if cli.agent {
+        let summary = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "run_id": run.run_id,
+            "outcome": run.execution.outcome,
+            "exit_code": sm.phase().agent_exit_code(),
+            "fps_native_avg": run.performance.fps_native_avg,
+            "fps_native_1pct_low": run.performance.fps_native_1pct_low,
+            "shader_warmup_sec": run.execution.shader_warmup_sec,
+            "vram_peak_mb": run.memory.vram_peak_mb,
+            "frame_gen_detected": run.performance.frame_gen_detected,
+            "saved_dir": saved_dir.to_string_lossy(),
+            "run_url": uploaded_url,
+        });
+        println!("{}", summary);
+    }
+
+    std::process::exit(sm.phase().agent_exit_code());
+}
