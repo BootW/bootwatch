@@ -21,6 +21,7 @@ impl TelemetryAdapter for MangoHudAdapter {
         }
         Some(FrameSample {
             pid: 0,
+            application: None,
             runtime: Some("Vulkan".to_string()),
             present_mode: None,
             ms_between_presents: ms,

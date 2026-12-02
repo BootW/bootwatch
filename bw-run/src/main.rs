@@ -7,19 +7,24 @@ mod state_machine;
 mod telemetry;
 mod upload;
 
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::Parser;
 
 use crate::capture::win_wgc::capture_target_window_client_rect;
 use crate::identity::{resolve_project_identity, IdentityFlags};
+use crate::process::pid_match::{
+    choose_fallback_presenter, program_image_name, zero_frame_diagnosis, UnmatchedPresenter,
+    FALLBACK_GRACE_SEC,
+};
 use crate::process::watch::WatchSession;
-use crate::process::win_job::ManagedProcess;
+use crate::process::win_job::{process_started_after, ManagedProcess};
+use crate::telemetry::line_decoder::StreamLineDecoder;
 use crate::schema::{
     compute_performance_metrics, downsample_timeseries, new_run_id, now_iso8601, BootwatchRunV1,
     CapturedFrameMeta, ExecutionMeta, HardwareMeta, MemoryMeta, RunnerMeta, SubmissionMeta,
@@ -166,6 +171,73 @@ fn collect_diag_text(diag_buf: &Arc<Mutex<Vec<String>>>) -> String {
         .unwrap_or_default()
 }
 
+fn push_diag(diag_buf: &Arc<Mutex<Vec<String>>>, line: &str) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut d) = diag_buf.lock() {
+        if d.len() < 16 {
+            d.push(trimmed.to_string());
+        }
+    }
+}
+
+/// Reads a child pipe on a background thread and hands over complete lines, whatever the
+/// encoding (PresentMon 2.x pipes UTF-16LE). A decode problem never ends the stream early.
+fn spawn_line_reader<R, F>(mut src: R, mut on_line: F)
+where
+    R: Read + Send + 'static,
+    F: FnMut(String) + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut decoder = StreamLineDecoder::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => decoder.push(&buf[..n]).into_iter().for_each(&mut on_line),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        decoder.finish().into_iter().for_each(&mut on_line);
+    });
+}
+
+/// Stops PresentMon and its ETW session. Killing the process alone leaves the real-time session
+/// running in the kernel (orphaned), so ask PresentMon to terminate the named session first.
+fn stop_presentmon(pm: &mut std::process::Child, binary: Option<&std::path::Path>, session: &str) {
+    if let Some(bin) = binary {
+        if let Ok(mut stopper) = Command::new(bin)
+            .args(["--terminate_existing_session", "--session_name", session])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if matches!(stopper.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = stopper.kill();
+        }
+        // Give the capture process a moment to notice its session ended and exit by itself.
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if matches!(pm.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = pm.kill();
+    let _ = pm.wait();
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -238,6 +310,11 @@ async fn main() {
     let samples_buf: Arc<Mutex<Vec<FrameSample>>> = Arc::new(Mutex::new(Vec::new()));
     let pm_diag_buf: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let pm_header_seen = Arc::new(AtomicBool::new(false));
+    let pm_rows_parsed = Arc::new(AtomicU64::new(0));
+    // Private ETW session per run: `--stop_existing_session` then only ever stops our own
+    // (possibly orphaned) session, never another tool's PresentMon capture.
+    let pm_session_name = format!("bw-run-{}", std::process::id());
+    let mut pm_binary: Option<std::path::PathBuf> = None;
 
     if cfg!(windows) {
         let pm_path = match locate_presentmon_binary() {
@@ -259,8 +336,15 @@ async fn main() {
         };
 
         presentmon_signed = ver.authenticode_valid;
+        pm_binary = Some(ver.path.clone());
         let mut pm = match Command::new(&ver.path)
-            .args(["--output_stdout", "--stop_existing_session", "--no_console_stats"])
+            .args([
+                "--output_stdout",
+                "--stop_existing_session",
+                "--no_console_stats",
+                "--session_name",
+                pm_session_name.as_str(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -277,31 +361,23 @@ async fn main() {
             let sink = Arc::clone(&samples_buf);
             let diag = Arc::clone(&pm_diag_buf);
             let seen = Arc::clone(&pm_header_seen);
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                let mut header: Option<Vec<String>> = None;
-                for line in reader.lines().map_while(Result::ok) {
-                    if header.is_none() {
-                        if is_presentmon_csv_header(&line) {
-                            header = Some(parse_presentmon_header(&line));
-                            seen.store(true, Ordering::SeqCst);
-                        } else {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                if let Ok(mut d) = diag.lock() {
-                                    if d.len() < 16 {
-                                        d.push(trimmed.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        continue;
+            let rows = Arc::clone(&pm_rows_parsed);
+            let mut header: Option<Vec<String>> = None;
+            spawn_line_reader(stdout, move |line| {
+                if header.is_none() {
+                    if is_presentmon_csv_header(&line) {
+                        header = Some(parse_presentmon_header(&line));
+                        seen.store(true, Ordering::SeqCst);
+                    } else {
+                        push_diag(&diag, &line);
                     }
-                    if let Some(ref h) = header {
-                        if let Some(sample) = parse_presentmon_csv_row(h, &line) {
-                            if let Ok(mut guard) = sink.lock() {
-                                guard.push(sample);
-                            }
+                    return;
+                }
+                if let Some(ref h) = header {
+                    if let Some(sample) = parse_presentmon_csv_row(h, &line) {
+                        rows.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut guard) = sink.lock() {
+                            guard.push(sample);
                         }
                     }
                 }
@@ -310,19 +386,7 @@ async fn main() {
 
         if let Some(stderr) = pm.stderr.take() {
             let diag = Arc::clone(&pm_diag_buf);
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        if let Ok(mut d) = diag.lock() {
-                            if d.len() < 16 {
-                                d.push(trimmed.to_string());
-                            }
-                        }
-                    }
-                }
-            });
+            spawn_line_reader(stderr, move |line| push_diag(&diag, &line));
         }
 
         // Preflight gate: confirm PresentMon ETW trace session actually starts before launching the target.
@@ -350,6 +414,8 @@ async fn main() {
     }
 
     let mut managed: Option<ManagedProcess> = None;
+    let spawn_wall = SystemTime::now();
+    let program_image = cli.command.first().and_then(|p| program_image_name(p));
     if !cli.watch {
         let prog = &cli.command[0];
         let args = &cli.command[1..];
@@ -390,6 +456,9 @@ async fn main() {
     let mut captured_milestones = [false; 3]; // t+15s, midpoint, end
 
     let mut locked_presenting_pid: Option<u32> = managed.as_ref().map(|m| m.root_pid);
+    let mut unmatched_presenters: HashMap<u32, UnmatchedPresenter> = HashMap::new();
+    let mut fallback_pid: Option<u32> = None;
+    let mut last_tracked: Vec<u32> = Vec::new();
 
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -399,6 +468,10 @@ async fn main() {
             .as_ref()
             .map(|m| m.tracked_pids().into_iter().collect())
             .unwrap_or_default();
+        if !tracked_pids.is_empty() {
+            last_tracked = tracked_pids.iter().copied().collect();
+            last_tracked.sort_unstable();
+        }
 
         // Drain 1 second of PresentMon samples
         let drained: Vec<FrameSample> = samples_buf
@@ -411,9 +484,14 @@ async fn main() {
             let matches_target = if cli.watch {
                 watch_session.observe_presenting_pid(s.pid).is_some()
             } else {
-                tracked_pids.contains(&s.pid)
+                tracked_pids.contains(&s.pid) || fallback_pid == Some(s.pid)
             };
             if !matches_target {
+                let entry = unmatched_presenters.entry(s.pid).or_default();
+                entry.frames += 1;
+                if entry.application.is_none() {
+                    entry.application = s.application.clone();
+                }
                 continue;
             }
             locked_presenting_pid = Some(s.pid);
@@ -429,6 +507,33 @@ async fn main() {
             if sm.phase() == RunPhase::Active {
                 all_native_ms.push(s.ms_between_presents);
                 all_display_ms.push(s.ms_between_display_change);
+            }
+        }
+
+        // The wrapped tree never presented (launcher hand-off, broker process, job breakaway):
+        // follow the busiest presenter that is the same image or was born after our launch.
+        if !cli.watch
+            && fallback_pid.is_none()
+            && observed_native_ms.is_empty()
+            && elapsed.as_secs_f64() >= FALLBACK_GRACE_SEC
+        {
+            if let Some(pid) = choose_fallback_presenter(
+                &unmatched_presenters,
+                program_image.as_deref(),
+                |pid| process_started_after(pid, spawn_wall),
+            ) {
+                let app = unmatched_presenters
+                    .get(&pid)
+                    .and_then(|p| p.application.clone())
+                    .unwrap_or_else(|| "<unknown>".into());
+                eprintln!(
+                    "[bw-run] target process tree presented no frames after {:.0}s; following presenter {} (pid {})",
+                    elapsed.as_secs_f64(),
+                    app,
+                    pid
+                );
+                fallback_pid = Some(pid);
+                locked_presenting_pid = Some(pid);
             }
         }
 
@@ -586,10 +691,26 @@ async fn main() {
                 fail_preflight(cli.agent, err.error_code(), &err.actionable_message());
             }
         }
-        let _ = pm.kill();
+        stop_presentmon(&mut pm, pm_binary.as_deref(), &pm_session_name);
     }
     if let Some(mut proc) = managed {
         let _ = proc.child.kill();
+    }
+
+    if cfg!(windows) && observed_native_ms.is_empty() {
+        eprintln!(
+            "[bw-run] no frames captured: {}",
+            zero_frame_diagnosis(
+                pm_rows_parsed.load(Ordering::Relaxed),
+                pm_header_seen.load(Ordering::SeqCst),
+                &last_tracked,
+                &unmatched_presenters,
+            )
+        );
+        let diag = collect_diag_text(&pm_diag_buf);
+        if !diag.trim().is_empty() {
+            eprintln!("[bw-run] PresentMon output: {}", diag.trim());
+        }
     }
 
     let total_duration_sec = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;

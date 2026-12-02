@@ -173,3 +173,38 @@ fn query_descendant_pids(root_pid: u32) -> Vec<u32> {
     }
     visited
 }
+
+/// True when `pid` was created at or after `since` (used to tell a freshly launched title apart
+/// from presenters that were already running). Unknown/inaccessible processes return false.
+#[cfg(windows)]
+pub fn process_started_after(pid: u32, since: std::time::SystemTime) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let Ok(since_unix) = since.duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let (mut created, mut exited, mut kernel, mut user) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        if !ok {
+            return false;
+        }
+        // FILETIME: 100 ns ticks since 1601-01-01.
+        let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+        let created_unix_secs = (ticks / 10_000_000).saturating_sub(EPOCH_DIFF_SECS);
+        // 2s slack for clock granularity between spawn and process creation.
+        created_unix_secs + 2 >= since_unix.as_secs()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_started_after(_pid: u32, _since: std::time::SystemTime) -> bool {
+    false
+}

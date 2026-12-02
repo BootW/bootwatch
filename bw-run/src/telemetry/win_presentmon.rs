@@ -86,15 +86,20 @@ pub fn classify_presentmon_startup_error(
     }
 }
 
+/// Per-frame interval columns across PresentMon CSV flavours: 1.x / `--v1_metrics`
+/// (`MsBetweenPresents`), 2.x default `--v2_metrics` (`FrameTime`), and 2.x app-timing
+/// (`MsBetweenAppStart`).
+pub const FRAME_INTERVAL_COLUMNS: &[&str] = &["MsBetweenPresents", "FrameTime", "MsBetweenAppStart"];
+
+/// Displayed-interval columns (1.x and 2.x names).
+pub const DISPLAY_INTERVAL_COLUMNS: &[&str] = &["DisplayedTime", "MsBetweenDisplayChange"];
+
 /// Returns true only when a stdout line is a genuine PresentMon CSV header (not an error/banner).
 pub fn is_presentmon_csv_header(line: &str) -> bool {
     let cols = parse_presentmon_header(line);
-    let has_pid = cols
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case("ProcessID") || c.eq_ignore_ascii_case("ProcessId"));
-    let has_ft = cols
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case("MsBetweenPresents") || c.eq_ignore_ascii_case("FrameTime"));
+    let has = |name: &str| cols.iter().any(|c| c.eq_ignore_ascii_case(name));
+    let has_pid = has("ProcessID");
+    let has_ft = FRAME_INTERVAL_COLUMNS.iter().any(|n| has(n));
     has_pid && has_ft
 }
 
@@ -279,12 +284,12 @@ pub fn parse_presentmon_csv_row(header: &[String], line: &str) -> Option<FrameSa
     };
 
     let pid = col(&["ProcessID", "ProcessId"])?.parse::<u32>().ok()?;
-    let ms_between_presents = col(&["MsBetweenPresents", "FrameTime"])?.parse::<f64>().ok()?;
+    let ms_between_presents = col(FRAME_INTERVAL_COLUMNS)?.parse::<f64>().ok()?;
     if !ms_between_presents.is_finite() || ms_between_presents <= 0.0 {
         return None;
     }
 
-    let ms_between_display_change = col(&["DisplayedTime", "MsBetweenDisplayChange"])
+    let ms_between_display_change = col(DISPLAY_INTERVAL_COLUMNS)
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0);
 
@@ -295,8 +300,13 @@ pub fn parse_presentmon_csv_row(header: &[String], line: &str) -> Option<FrameSa
         .filter(|v| !v.is_empty() && *v != "NA")
         .map(|v| v.to_string());
 
+    let application = col(&["Application", "ProcessName"])
+        .filter(|v| !v.is_empty() && *v != "NA" && *v != "<unknown>")
+        .map(|v| v.to_string());
+
     Some(FrameSample {
         pid,
+        application,
         runtime,
         present_mode,
         ms_between_presents,
@@ -347,6 +357,50 @@ mod tests {
         assert!(is_presentmon_csv_header(
             "Application,ProcessID,SwapChainAddress,Runtime,MsBetweenPresents,MsBetweenDisplayChange"
         ));
+    }
+
+    /// Regression for bw-run <= 0.1.3 recording zero frames: PresentMon 2.6 pipes UTF-16LE (with
+    /// a BOM) on stdout. The bytes must survive decoding, header detection, and row parsing.
+    #[test]
+    fn parses_real_presentmon_2_6_utf16le_stdout() {
+        use crate::telemetry::line_decoder::StreamLineDecoder;
+        let text = "Application,ProcessID,SwapChainAddress,PresentRuntime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,FrameType,CPUStartTime,FrameTime,CPUBusy,CPUWait,GPULatency,GPUTime,GPUBusy,GPUWait,DisplayLatency,DisplayedTime,AnimationError,AnimationTime,MsFlipDelay\r\n\
+xcl.exe,9912,0x0000020F1A2B3C40,DXGI,1,0,0,Composed: Flip,Application,1234.5678,33.3412,30.1,3.2,1.0,12.5,12.0,0.5,40.2,33.3300,0.0,1200.1,NA\r\n\
+xcl.exe,9912,0x0000020F1A2B3C40,DXGI,1,0,0,Composed: Flip,Application,1267.9090,33.3500,30.0,3.3,1.0,12.4,12.1,0.4,NA,NA,NA,NA,NA\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+
+        let mut decoder = StreamLineDecoder::new();
+        let mut header: Option<Vec<String>> = None;
+        let mut samples = Vec::new();
+        for chunk in bytes.chunks(5) {
+            for line in decoder.push(chunk) {
+                match header {
+                    None => {
+                        assert!(is_presentmon_csv_header(&line), "header not recognised: {line}");
+                        header = Some(parse_presentmon_header(&line));
+                    }
+                    Some(ref h) => samples.extend(parse_presentmon_csv_row(h, &line)),
+                }
+            }
+        }
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].pid, 9912);
+        assert_eq!(samples[0].application.as_deref(), Some("xcl.exe"));
+        assert!((samples[0].ms_between_presents - 33.3412).abs() < 1e-6);
+        assert!((samples[0].ms_between_display_change.unwrap() - 33.33).abs() < 1e-6);
+        // Dropped frame: still counted for native FPS, no displayed interval.
+        assert!(samples[1].ms_between_display_change.is_none());
+
+        // Raw UTF-16 bytes are NOT valid UTF-8 lines; this is what 0.1.3 choked on.
+        assert!(std::str::from_utf8(&bytes).is_err());
+    }
+
+    #[test]
+    fn accepts_app_timing_header_alias() {
+        assert!(is_presentmon_csv_header("Application,ProcessID,MsBetweenAppStart,MsCPUBusy"));
     }
 
     #[test]

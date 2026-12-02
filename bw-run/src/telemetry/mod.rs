@@ -1,3 +1,4 @@
+pub mod line_decoder;
 pub mod linux_mangohud;
 pub mod macos_metal;
 pub mod win_presentmon;
@@ -6,6 +7,9 @@ pub mod win_resources;
 #[derive(Debug, Clone)]
 pub struct FrameSample {
     pub pid: u32,
+    /// PresentMon `Application` column (process image name); used only for local matching and
+    /// diagnostics, never serialized or uploaded.
+    pub application: Option<String>,
     pub runtime: Option<String>,
     pub present_mode: Option<String>,
     pub ms_between_presents: f64,

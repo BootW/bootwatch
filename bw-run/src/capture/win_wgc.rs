@@ -22,12 +22,30 @@ pub fn capture_target_window_client_rect(target_pid: u32) -> Result<CroppedCaptu
         EnumWindows, GetClientRect, GetWindowThreadProcessId, IsWindowVisible,
     };
 
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+
     struct FindCtx {
         pid: u32,
         visible_hwnd: Option<HWND>,
         visible_area: i64,
+        cloaked_hwnd: Option<HWND>,
+        cloaked_area: i64,
         fallback_hwnd: Option<HWND>,
         fallback_area: i64,
+    }
+
+    /// `IsWindowVisible` is true for DWM-cloaked windows (hidden UWP/compat surfaces, a host's
+    /// placeholder "screen" window), which composite nothing and capture as solid black.
+    unsafe fn is_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked: u32 = 0;
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -42,7 +60,12 @@ pub fn capture_target_window_client_rect(target_pid: u32) -> Result<CroppedCaptu
                 if w >= 64 && h >= 64 {
                     let area = w * h;
                     if IsWindowVisible(hwnd).as_bool() {
-                        if area > ctx.visible_area {
+                        if is_cloaked(hwnd) {
+                            if area > ctx.cloaked_area {
+                                ctx.cloaked_area = area;
+                                ctx.cloaked_hwnd = Some(hwnd);
+                            }
+                        } else if area > ctx.visible_area {
                             ctx.visible_area = area;
                             ctx.visible_hwnd = Some(hwnd);
                         }
@@ -60,6 +83,8 @@ pub fn capture_target_window_client_rect(target_pid: u32) -> Result<CroppedCaptu
         pid: target_pid,
         visible_hwnd: None,
         visible_area: 0,
+        cloaked_hwnd: None,
+        cloaked_area: 0,
         fallback_hwnd: None,
         fallback_area: 0,
     };
@@ -69,6 +94,7 @@ pub fn capture_target_window_client_rect(target_pid: u32) -> Result<CroppedCaptu
 
     let hwnd = ctx
         .visible_hwnd
+        .or(ctx.cloaked_hwnd)
         .or(ctx.fallback_hwnd)
         .ok_or_else(|| format!("No client window found for PID {}", target_pid))?;
 
