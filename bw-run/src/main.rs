@@ -10,6 +10,7 @@ mod upload;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,8 +28,9 @@ use crate::schema::{
 use crate::scrub::{assert_no_leaks, scrub_payload};
 use crate::state_machine::{classify_crash, RunPhase, RunStateMachine};
 use crate::telemetry::win_presentmon::{
-    locate_presentmon_binary, parse_presentmon_csv_row, parse_presentmon_header,
-    verify_presentmon_binary, PRESENTMON_BACKEND_LABEL,
+    classify_presentmon_startup_error, is_presentmon_csv_header, locate_presentmon_binary,
+    parse_presentmon_csv_row, parse_presentmon_header, verify_presentmon_binary,
+    PRESENTMON_BACKEND_LABEL,
 };
 use crate::telemetry::win_resources::{query_hardware_inventory, sample_resources};
 use crate::telemetry::FrameSample;
@@ -134,6 +136,29 @@ fn os_family_name() -> &'static str {
     }
 }
 
+fn fail_preflight(agent: bool, error_code: &str, message: &str) -> ! {
+    eprintln!("[bw-run] {}", message);
+    if agent {
+        let summary = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "outcome": "preflight_error",
+            "error_code": error_code,
+            "error_message": message,
+            "exit_code": 2,
+            "run_url": serde_json::Value::Null,
+        });
+        println!("{}", summary);
+    }
+    std::process::exit(2);
+}
+
+fn collect_diag_text(diag_buf: &Arc<Mutex<Vec<String>>>) -> String {
+    diag_buf
+        .lock()
+        .map(|g| g.join(" | "))
+        .unwrap_or_default()
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -169,47 +194,117 @@ async fn main() {
     let mut presentmon_signed = false;
     let mut presentmon_child: Option<std::process::Child> = None;
     let samples_buf: Arc<Mutex<Vec<FrameSample>>> = Arc::new(Mutex::new(Vec::new()));
+    let pm_diag_buf: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let pm_header_seen = Arc::new(AtomicBool::new(false));
 
     if cfg!(windows) {
-        if let Some(pm_path) = locate_presentmon_binary() {
-            match verify_presentmon_binary(&pm_path, None) {
-                Ok(ver) => {
-                    presentmon_signed = ver.authenticode_valid;
-                    if let Ok(mut pm) = Command::new(&ver.path)
-                        .args(["--output_stdout", "--stop_existing_session", "--no_console_stats"])
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
-                        if let Some(stdout) = pm.stdout.take() {
-                            let sink = Arc::clone(&samples_buf);
-                            std::thread::spawn(move || {
-                                let reader = BufReader::new(stdout);
-                                let mut header: Option<Vec<String>> = None;
-                                for line in reader.lines().map_while(Result::ok) {
-                                    if header.is_none() {
-                                        header = Some(parse_presentmon_header(&line));
-                                        continue;
-                                    }
-                                    if let Some(ref h) = header {
-                                        if let Some(sample) = parse_presentmon_csv_row(h, &line) {
-                                            if let Ok(mut guard) = sink.lock() {
-                                                guard.push(sample);
-                                            }
-                                        }
+        let pm_path = match locate_presentmon_binary() {
+            Some(path) => path,
+            None => fail_preflight(
+                cli.agent,
+                "presentmon_not_found",
+                "Intel PresentMon 2.6 binary not found. Place PresentMon-2.6.0-x64.exe (or PresentMon.exe) next to bw-run.exe, or set BW_PRESENTMON_PATH.",
+            ),
+        };
+
+        let ver = match verify_presentmon_binary(&pm_path, None) {
+            Ok(ver) => ver,
+            Err(err) => fail_preflight(
+                cli.agent,
+                "presentmon_signature_rejected",
+                &format!("PresentMon security gate rejected binary: {}", err),
+            ),
+        };
+
+        presentmon_signed = ver.authenticode_valid;
+        let mut pm = match Command::new(&ver.path)
+            .args(["--output_stdout", "--stop_existing_session", "--no_console_stats"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => fail_preflight(
+                cli.agent,
+                "presentmon_spawn_failed",
+                &format!("Failed to launch PresentMon: {}", err),
+            ),
+        };
+
+        if let Some(stdout) = pm.stdout.take() {
+            let sink = Arc::clone(&samples_buf);
+            let diag = Arc::clone(&pm_diag_buf);
+            let seen = Arc::clone(&pm_header_seen);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                let mut header: Option<Vec<String>> = None;
+                for line in reader.lines().map_while(Result::ok) {
+                    if header.is_none() {
+                        if is_presentmon_csv_header(&line) {
+                            header = Some(parse_presentmon_header(&line));
+                            seen.store(true, Ordering::SeqCst);
+                        } else {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                if let Ok(mut d) = diag.lock() {
+                                    if d.len() < 16 {
+                                        d.push(trimmed.to_string());
                                     }
                                 }
-                            });
+                            }
                         }
-                        presentmon_child = Some(pm);
+                        continue;
+                    }
+                    if let Some(ref h) = header {
+                        if let Some(sample) = parse_presentmon_csv_row(h, &line) {
+                            if let Ok(mut guard) = sink.lock() {
+                                guard.push(sample);
+                            }
+                        }
                     }
                 }
-                Err(err) => {
-                    eprintln!("[bw-run] PresentMon security gate rejected binary: {}", err);
-                    std::process::exit(2);
-                }
-            }
+            });
         }
+
+        if let Some(stderr) = pm.stderr.take() {
+            let diag = Arc::clone(&pm_diag_buf);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(mut d) = diag.lock() {
+                            if d.len() < 16 {
+                                d.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Preflight gate: confirm PresentMon ETW trace session actually starts before launching the target.
+        let preflight_deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < preflight_deadline {
+            if pm_header_seen.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(Some(status)) = pm.try_wait() {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let diag = collect_diag_text(&pm_diag_buf);
+                let err = classify_presentmon_startup_error(&diag, status.code());
+                fail_preflight(cli.agent, err.error_code(), &err.actionable_message());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if let Ok(Some(status)) = pm.try_wait() {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let diag = collect_diag_text(&pm_diag_buf);
+            let err = classify_presentmon_startup_error(&diag, status.code());
+            fail_preflight(cli.agent, err.error_code(), &err.actionable_message());
+        }
+
+        presentmon_child = Some(pm);
     }
 
     let mut managed: Option<ManagedProcess> = None;
@@ -403,9 +498,35 @@ async fn main() {
             sm.on_timeout();
             break;
         }
+
+        // Mid-run PresentMon watchdog: if PresentMon dies before collecting any frames, fail fast with exit 2
+        if all_native_ms.is_empty() {
+            if let Some(ref mut pm) = presentmon_child {
+                if let Ok(Some(status)) = pm.try_wait() {
+                    if let Some(mut proc) = managed.take() {
+                        let _ = proc.child.kill();
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let diag = collect_diag_text(&pm_diag_buf);
+                    let err = classify_presentmon_startup_error(&diag, status.code());
+                    fail_preflight(cli.agent, err.error_code(), &err.actionable_message());
+                }
+            }
+        }
     }
 
     if let Some(mut pm) = presentmon_child {
+        if all_native_ms.is_empty() {
+            if let Ok(Some(status)) = pm.try_wait() {
+                if let Some(mut proc) = managed.take() {
+                    let _ = proc.child.kill();
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let diag = collect_diag_text(&pm_diag_buf);
+                let err = classify_presentmon_startup_error(&diag, status.code());
+                fail_preflight(cli.agent, err.error_code(), &err.actionable_message());
+            }
+        }
         let _ = pm.kill();
     }
     if let Some(mut proc) = managed {

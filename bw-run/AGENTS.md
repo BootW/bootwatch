@@ -84,7 +84,7 @@ bw-run --agent \
 | Exit Code | `outcome` | Meaning | Recommended Agent Action |
 | --- | --- | --- | --- |
 | `0` | `completed` | Sustained active rendering (`>= 2.0` native FPS) achieved AND at least 1 captured frame passed the non-blank entropy guard. | Record benchmark metrics (`fps_native_avg`, `fps_native_1pct_low`, `vram_peak_mb`, `run_url`). |
-| `2` | *(CLI/preflight error)* | Invalid arguments, local bundle write failure, or hard privacy-leak guard triggered in `assert_no_leaks()`. | Inspect `stderr`; do not retry blindly. |
+| `2` | `preflight_error` | Invalid arguments, PresentMon ETW `access denied` (`presentmon_etw_access_denied` — requires Administrator or Windows `"Performance Log Users"` group), missing/unsigned PresentMon (`presentmon_not_found` / `presentmon_signature_rejected`), local bundle write failure, or hard privacy-leak guard triggered in `assert_no_leaks()`. Never spawns the target or uploads. | Inspect `stderr` / `error_code` on `stdout`; fix permissions before retrying. |
 | `10` | `crash_warmup` | Process exited/crashed during shader compilation warmup before reaching active rendering. | Flag build regression in warmup; check `crash_class` in `bootwatch-run-v1.json`. |
 | `11` | `blank_swapchain` | Swapchain presented frames, but all captured client-rect frames were blank/solid-color (`blank_flagged = true`). | Treat as rendering/black-screen failure (not a valid visual proof). |
 | `12` | `timeout_warmup` | Hit `--max-total` while still stuck in shader warmup (never reached sustained `>= 2.0` FPS). | Treat as hang/deadlock or increase `--max-total` for cold shader caches. |

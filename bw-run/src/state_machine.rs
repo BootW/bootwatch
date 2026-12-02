@@ -66,7 +66,7 @@ pub fn classify_crash(
     }
     match code_u32 {
         Some(0xC000_0005) => "access_violation",
-        Some(0xC000_00FD) => "stack_overflow",
+        Some(0xC000_00FD) | Some(0xC000_0409) => "stack_overflow",
         Some(0x887A_0005) | Some(0x887A_0006) => "dxgi_device_hung_or_removed",
         Some(0xE043_4352) => "clr_managed_exception",
         _ => "unknown",

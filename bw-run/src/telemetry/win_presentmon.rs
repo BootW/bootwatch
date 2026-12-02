@@ -4,6 +4,100 @@ use crate::telemetry::{FrameSample, TelemetryAdapter};
 
 pub const PRESENTMON_BACKEND_LABEL: &str = "presentmon-2.6.0";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresentMonStartupError {
+    EtwAccessDenied {
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+    ExitedPrematurely {
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+}
+
+impl PresentMonStartupError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            PresentMonStartupError::EtwAccessDenied { .. } => "presentmon_etw_access_denied",
+            PresentMonStartupError::ExitedPrematurely { .. } => "presentmon_startup_failed",
+        }
+    }
+
+    pub fn actionable_message(&self) -> String {
+        match self {
+            PresentMonStartupError::EtwAccessDenied { stderr, .. } => {
+                let trimmed = stderr.trim();
+                let detail = if trimmed.is_empty() {
+                    "access denied".to_string()
+                } else {
+                    trimmed.to_string()
+                };
+                format!(
+                    "PresentMon failed to start ETW trace session ({}). PresentMon requires Administrator privileges or membership in the Windows \"Performance Log Users\" group (run elevated, or execute `net localgroup \"Performance Log Users\" %USERNAME% /add` as Administrator and sign out/in).",
+                    detail
+                )
+            }
+            PresentMonStartupError::ExitedPrematurely { exit_code, stderr } => {
+                let code_label = exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let trimmed = stderr.trim();
+                if trimmed.is_empty() {
+                    format!(
+                        "PresentMon exited prematurely before capturing frames (exit code {}). Verify Intel PresentMon 2.6 works standalone in this shell.",
+                        code_label
+                    )
+                } else {
+                    format!(
+                        "PresentMon exited prematurely (exit code {}): {}",
+                        code_label, trimmed
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Classifies a premature PresentMon exit from its captured stderr/stdout output.
+pub fn classify_presentmon_startup_error(
+    diagnostic_output: &str,
+    exit_code: Option<i32>,
+) -> PresentMonStartupError {
+    let lower = diagnostic_output.to_ascii_lowercase();
+    let is_etw_denied = lower.contains("access denied")
+        || lower.contains("failed to start trace session")
+        || lower.contains("performance log users")
+        || lower.contains("administrator")
+        || lower.contains("insufficient privilege")
+        || lower.contains("0x00000005")
+        || lower.contains("error 5");
+
+    if is_etw_denied {
+        PresentMonStartupError::EtwAccessDenied {
+            exit_code,
+            stderr: diagnostic_output.trim().to_string(),
+        }
+    } else {
+        PresentMonStartupError::ExitedPrematurely {
+            exit_code,
+            stderr: diagnostic_output.trim().to_string(),
+        }
+    }
+}
+
+/// Returns true only when a stdout line is a genuine PresentMon CSV header (not an error/banner).
+pub fn is_presentmon_csv_header(line: &str) -> bool {
+    let cols = parse_presentmon_header(line);
+    let has_pid = cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("ProcessID") || c.eq_ignore_ascii_case("ProcessId"));
+    let has_ft = cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("MsBetweenPresents") || c.eq_ignore_ascii_case("FrameTime"));
+    has_pid && has_ft
+}
+
 #[derive(Debug, Clone)]
 pub struct PresentMonVerification {
     pub path: PathBuf,
@@ -226,5 +320,27 @@ mod tests {
         assert_eq!(sample.present_mode.as_deref(), Some("Hardware: Independent Flip"));
         assert!((sample.ms_between_presents - 28.5).abs() < 0.001);
         assert!((sample.ms_between_display_change.unwrap() - 14.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn classifies_etw_access_denied_and_rejects_error_text_as_csv_header() {
+        let stderr = "error: failed to start trace session: access denied";
+        let err = classify_presentmon_startup_error(stderr, Some(1));
+        assert_eq!(err.error_code(), "presentmon_etw_access_denied");
+        let msg = err.actionable_message();
+        assert!(msg.contains("Administrator"));
+        assert!(msg.contains("Performance Log Users"));
+
+        assert!(!is_presentmon_csv_header(stderr));
+        assert!(is_presentmon_csv_header(
+            "Application,ProcessID,SwapChainAddress,Runtime,MsBetweenPresents,MsBetweenDisplayChange"
+        ));
+    }
+
+    #[test]
+    fn classifies_generic_premature_exit() {
+        let err = classify_presentmon_startup_error("fatal: invalid argument", Some(2));
+        assert_eq!(err.error_code(), "presentmon_startup_failed");
+        assert!(err.actionable_message().contains("invalid argument"));
     }
 }
