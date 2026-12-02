@@ -373,10 +373,13 @@ async fn main() {
 
     let mut all_native_ms: Vec<f64> = Vec::new();
     let mut all_display_ms: Vec<Option<f64>> = Vec::new();
+    let mut observed_native_ms: Vec<f64> = Vec::new();
+    let mut observed_display_ms: Vec<Option<f64>> = Vec::new();
     let mut graphics_api: Option<String> = None;
     let mut present_mode: Option<String> = None;
     let mut resolution: Option<String> = None;
     let mut timeseries: Vec<Timeseries1HzPoint> = Vec::new();
+    let mut observed_timeseries: Vec<Timeseries1HzPoint> = Vec::new();
     let mut vram_peak_mb: u32 = 0;
     let mut ram_peak_mb: u32 = 0;
     let mut last_ram_pct: f64 = 0.0;
@@ -421,6 +424,8 @@ async fn main() {
                 present_mode = s.present_mode.clone();
             }
             sec_native.push(s.ms_between_presents);
+            observed_native_ms.push(s.ms_between_presents);
+            observed_display_ms.push(s.ms_between_display_change);
             if sm.phase() == RunPhase::Active {
                 all_native_ms.push(s.ms_between_presents);
                 all_display_ms.push(s.ms_between_display_change);
@@ -476,13 +481,25 @@ async fn main() {
             active_started = Some(Instant::now());
         }
 
+        let mut sorted_sec = sec_native.clone();
+        sorted_sec.sort_by(|a, b| a.total_cmp(b));
+        let ft_p99 = crate::schema::percentile_sorted(&sorted_sec, 0.99);
+        let obs_t = (elapsed.as_secs_f64().round() as u32)
+            .max(observed_timeseries.last().map(|p| p.t + 1).unwrap_or(1));
+        observed_timeseries.push(Timeseries1HzPoint {
+            t: obs_t,
+            fps: (sec_fps * 10.0).round() / 10.0,
+            ft_p99: (ft_p99 * 100.0).round() / 100.0,
+            vram_mb: res_snap.vram_used_mb,
+            ram_mb: res_snap.ram_used_mb,
+        });
+
         if let Some(act_start) = active_started {
             let act_sec = act_start.elapsed().as_secs_f64();
-            let mut sorted_sec = sec_native.clone();
-            sorted_sec.sort_by(|a, b| a.total_cmp(b));
-            let ft_p99 = crate::schema::percentile_sorted(&sorted_sec, 0.99);
+            let act_t = (act_sec.round() as u32)
+                .max(timeseries.last().map(|p| p.t + 1).unwrap_or(1));
             timeseries.push(Timeseries1HzPoint {
-                t: act_sec.round() as u32,
+                t: act_t,
                 fps: (sec_fps * 10.0).round() / 10.0,
                 ft_p99: (ft_p99 * 100.0).round() / 100.0,
                 vram_mb: res_snap.vram_used_mb,
@@ -542,7 +559,7 @@ async fn main() {
         }
 
         // Mid-run PresentMon watchdog: if PresentMon dies before collecting any frames, fail fast with exit 2
-        if all_native_ms.is_empty() {
+        if observed_native_ms.is_empty() {
             if let Some(ref mut pm) = presentmon_child {
                 if let Ok(Some(status)) = pm.try_wait() {
                     if let Some(mut proc) = managed.take() {
@@ -558,7 +575,7 @@ async fn main() {
     }
 
     if let Some(mut pm) = presentmon_child {
-        if all_native_ms.is_empty() {
+        if observed_native_ms.is_empty() {
             if let Ok(Some(status)) = pm.try_wait() {
                 if let Some(mut proc) = managed.take() {
                     let _ = proc.child.kill();
@@ -577,7 +594,17 @@ async fn main() {
 
     let total_duration_sec = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     let active_duration_sec = active_started.map(|a| (a.elapsed().as_secs_f64() * 10.0).round() / 10.0);
-    let perf = compute_performance_metrics(&all_native_ms, &all_display_ms);
+    let (final_native_ms, final_display_ms) = if !all_native_ms.is_empty() {
+        (&all_native_ms, &all_display_ms)
+    } else {
+        (&observed_native_ms, &observed_display_ms)
+    };
+    let final_timeseries = if !timeseries.is_empty() {
+        &timeseries
+    } else {
+        &observed_timeseries
+    };
+    let perf = compute_performance_metrics(final_native_ms, final_display_ms);
     let crash_class = classify_crash(exit_code, timed_out, last_ram_pct, last_vram_pct);
     let vram_budget_exceeded = hw.vram_total_mb > 0 && vram_peak_mb >= ((hw.vram_total_mb as f64) * 0.96) as u32;
 
@@ -620,7 +647,7 @@ async fn main() {
             vram_budget_exceeded,
             ram_peak_mb: if ram_peak_mb > 0 { Some(ram_peak_mb) } else { None },
         },
-        timeseries_1hz: downsample_timeseries(&timeseries),
+        timeseries_1hz: downsample_timeseries(final_timeseries),
         frames: frame_metas,
         submission: SubmissionMeta {
             tester_handle: cli.handle,

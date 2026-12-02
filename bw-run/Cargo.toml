@@ -1,6 +1,6 @@
 [package]
 name = "bw-run"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 description = "Non-invasive OS-level telemetry flight recorder for Bootwatch (bootwatch.fun)"
@@ -26,7 +26,10 @@ windows = { version = "0.58", features = [
   "Win32_Graphics_Gdi",
   "Win32_Security_Cryptography",
   "Win32_Security_WinTrust",
+  "Win32_Storage_Xps",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
+  "Win32_System_Performance",
   "Win32_System_ProcessStatus",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",

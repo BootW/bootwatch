@@ -284,11 +284,11 @@ pub fn parse_presentmon_csv_row(header: &[String], line: &str) -> Option<FrameSa
         return None;
     }
 
-    let ms_between_display_change = col(&["MsBetweenDisplayChange"])
+    let ms_between_display_change = col(&["DisplayedTime", "MsBetweenDisplayChange"])
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0);
 
-    let runtime = col(&["Runtime"])
+    let runtime = col(&["PresentRuntime", "Runtime"])
         .filter(|v| !v.is_empty() && *v != "NA")
         .map(|v| v.to_string());
     let present_mode = col(&["PresentMode"])
@@ -310,6 +310,7 @@ mod tests {
 
     #[test]
     fn parses_presentmon_2_6_csv_row() {
+        // PresentMon 1.x column names
         let header = parse_presentmon_header(
             "Application,ProcessID,SwapChainAddress,Runtime,SyncInterval,PresentFlags,PresentMode,MsBetweenPresents,MsBetweenDisplayChange",
         );
@@ -320,6 +321,17 @@ mod tests {
         assert_eq!(sample.present_mode.as_deref(), Some("Hardware: Independent Flip"));
         assert!((sample.ms_between_presents - 28.5).abs() < 0.001);
         assert!((sample.ms_between_display_change.unwrap() - 14.25).abs() < 0.001);
+
+        // PresentMon 2.6.0 default v2_metrics column names
+        let v2_header = parse_presentmon_header(
+            "Application,ProcessID,SwapChainAddress,PresentRuntime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,CPUStartTime,FrameTime,DisplayedTime",
+        );
+        let v2_row = "xcl.exe,9912,0x000002,D3D12,1,0,0,Composed: Flip,12.0,33.33,33.33";
+        let v2_sample = parse_presentmon_csv_row(&v2_header, v2_row).expect("must parse v2 PresentMon row");
+        assert_eq!(v2_sample.pid, 9912);
+        assert_eq!(v2_sample.runtime.as_deref(), Some("D3D12"));
+        assert!((v2_sample.ms_between_presents - 33.33).abs() < 0.001);
+        assert!((v2_sample.ms_between_display_change.unwrap() - 33.33).abs() < 0.001);
     }
 
     #[test]

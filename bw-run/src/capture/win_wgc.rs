@@ -17,27 +17,40 @@ pub fn capture_target_window_client_rect(target_pid: u32) -> Result<CroppedCaptu
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         SRCCOPY,
     };
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetWindowThreadProcessId, IsWindowVisible,
     };
 
     struct FindCtx {
         pid: u32,
-        hwnd: Option<HWND>,
+        visible_hwnd: Option<HWND>,
+        visible_area: i64,
+        fallback_hwnd: Option<HWND>,
+        fallback_area: i64,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut FindCtx);
         let mut win_pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
-        if win_pid == ctx.pid && IsWindowVisible(hwnd).as_bool() {
+        if win_pid == ctx.pid {
             let mut rect = RECT::default();
-            if GetClientRect(hwnd, &mut rect).is_ok()
-                && (rect.right - rect.left) >= 64
-                && (rect.bottom - rect.top) >= 64
-            {
-                ctx.hwnd = Some(hwnd);
-                return BOOL(0);
+            if GetClientRect(hwnd, &mut rect).is_ok() {
+                let w = (rect.right - rect.left) as i64;
+                let h = (rect.bottom - rect.top) as i64;
+                if w >= 64 && h >= 64 {
+                    let area = w * h;
+                    if IsWindowVisible(hwnd).as_bool() {
+                        if area > ctx.visible_area {
+                            ctx.visible_area = area;
+                            ctx.visible_hwnd = Some(hwnd);
+                        }
+                    } else if area > ctx.fallback_area {
+                        ctx.fallback_area = area;
+                        ctx.fallback_hwnd = Some(hwnd);
+                    }
+                }
             }
         }
         BOOL(1)
@@ -45,15 +58,19 @@ pub fn capture_target_window_client_rect(target_pid: u32) -> Result<CroppedCaptu
 
     let mut ctx = FindCtx {
         pid: target_pid,
-        hwnd: None,
+        visible_hwnd: None,
+        visible_area: 0,
+        fallback_hwnd: None,
+        fallback_area: 0,
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut FindCtx as isize));
     }
 
     let hwnd = ctx
-        .hwnd
-        .ok_or_else(|| format!("No visible client window found for PID {}", target_pid))?;
+        .visible_hwnd
+        .or(ctx.fallback_hwnd)
+        .ok_or_else(|| format!("No client window found for PID {}", target_pid))?;
 
     unsafe {
         let mut rect = RECT::default();
@@ -70,18 +87,24 @@ pub fn capture_target_window_client_rect(target_pid: u32) -> Result<CroppedCaptu
         let hbitmap = CreateCompatibleBitmap(hdc_window, width as i32, height as i32);
         let old_obj = SelectObject(hdc_mem, hbitmap);
 
-        let blit_ok = BitBlt(
-            hdc_mem,
-            0,
-            0,
-            width as i32,
-            height as i32,
-            hdc_window,
-            0,
-            0,
-            SRCCOPY,
-        )
-        .is_ok();
+        // PW_CLIENTONLY (0x1) | PW_RENDERFULLCONTENT (0x2) captures DWM-composed D3D12/Vulkan flip-model windows
+        let print_ok = PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(0x1 | 0x2)).as_bool();
+        let blit_ok = if print_ok {
+            true
+        } else {
+            BitBlt(
+                hdc_mem,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                hdc_window,
+                0,
+                0,
+                SRCCOPY,
+            )
+            .is_ok()
+        };
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {

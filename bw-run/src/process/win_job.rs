@@ -32,17 +32,27 @@ impl ManagedProcess {
         })
     }
 
-    /// Returns all active PIDs belonging to this Job Object process tree (root + children).
+    /// Returns all active PIDs belonging to this process tree (Win32 Job Object + ToolHelp descendant walk).
     pub fn tracked_pids(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = vec![self.root_pid];
         #[cfg(windows)]
-        if let Some(job) = self.job_handle {
-            if let Ok(pids) = query_job_pids(job) {
-                if !pids.is_empty() {
-                    return pids;
+        {
+            if let Some(job) = self.job_handle {
+                if let Ok(pids) = query_job_pids(job) {
+                    for pid in pids {
+                        if !out.contains(&pid) {
+                            out.push(pid);
+                        }
+                    }
+                }
+            }
+            for pid in query_descendant_pids(self.root_pid) {
+                if !out.contains(&pid) {
+                    out.push(pid);
                 }
             }
         }
-        vec![self.root_pid]
+        out
     }
 }
 
@@ -114,4 +124,52 @@ fn query_job_pids(job: windows::Win32::Foundation::HANDLE) -> Result<Vec<u32>, S
         }
         Ok(out)
     }
+}
+
+#[cfg(windows)]
+fn query_descendant_pids(root_pid: u32) -> Vec<u32> {
+    use std::collections::{HashMap, VecDeque};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                children_by_parent
+                    .entry(entry.th32ParentProcessID)
+                    .or_default()
+                    .push(entry.th32ProcessID);
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+
+    let mut visited = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root_pid);
+    while let Some(pid) = queue.pop_front() {
+        if let Some(kids) = children_by_parent.get(&pid) {
+            for &kid in kids {
+                if !visited.contains(&kid) && kid != root_pid {
+                    visited.push(kid);
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    visited
 }

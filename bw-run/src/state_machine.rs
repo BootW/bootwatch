@@ -78,6 +78,7 @@ pub struct RunStateMachine {
     rolling_5s_fps: VecDeque<(f64, f64)>, // (elapsed_sec, native_fps)
     warmup_completed_at_sec: Option<f64>,
     saw_swapchain_presents: bool,
+    sustained_presenting_secs: u32,
     non_blank_frames_captured: usize,
     total_frames_captured: usize,
 }
@@ -89,6 +90,7 @@ impl RunStateMachine {
             rolling_5s_fps: VecDeque::new(),
             warmup_completed_at_sec: None,
             saw_swapchain_presents: false,
+            sustained_presenting_secs: 0,
             non_blank_frames_captured: 0,
             total_frames_captured: 0,
         }
@@ -136,6 +138,7 @@ impl RunStateMachine {
                     / self.rolling_5s_fps.len() as f64
             };
             if rolling_avg >= 2.0 {
+                self.sustained_presenting_secs = self.sustained_presenting_secs.saturating_add(1);
                 if let Some(non_blank) = initial_capture_non_blank {
                     self.total_frames_captured += 1;
                     if non_blank {
@@ -143,7 +146,14 @@ impl RunStateMachine {
                         self.warmup_completed_at_sec = Some((elapsed_sec * 10.0).round() / 10.0);
                         self.phase = RunPhase::Active;
                     }
+                } else if self.sustained_presenting_secs >= 3 && self.total_frames_captured == 0 {
+                    // Window capture unavailable (e.g. cloaked/headless DX12 swapchain), but PresentMon confirms
+                    // sustained >= 2.0 FPS presentation: enter Active so FPS/VRAM/timeseries telemetry are recorded.
+                    self.warmup_completed_at_sec = Some((elapsed_sec * 10.0).round() / 10.0);
+                    self.phase = RunPhase::Active;
                 }
+            } else {
+                self.sustained_presenting_secs = 0;
             }
         }
     }
@@ -257,6 +267,17 @@ mod tests {
         s13.on_process_spawned();
         s13.on_second_tick(7.0, 45.0, Some(true));
         assert_eq!(s13.on_process_exit(Some(0x887A_0005u32 as i64)).agent_exit_code(), 13);
+
+        // Cloaked/headless swapchain with sustained >= 2.0 FPS transitions to Active after 3s even without GDI capture
+        let mut cloaked = RunStateMachine::new();
+        cloaked.on_process_spawned();
+        cloaked.on_second_tick(8.0, 29.5, None);
+        cloaked.on_second_tick(9.0, 30.1, None);
+        assert_eq!(cloaked.phase(), RunPhase::Warmup);
+        cloaked.on_second_tick(10.0, 30.0, None);
+        assert_eq!(cloaked.phase(), RunPhase::Active);
+        assert_eq!(cloaked.shader_warmup_sec(), Some(10.0));
+        assert_eq!(cloaked.on_process_exit(Some(0xC000_0409u32 as i64)).agent_exit_code(), 13);
     }
 
     #[test]

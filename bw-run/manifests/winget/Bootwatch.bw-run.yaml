@@ -1,5 +1,5 @@
 PackageIdentifier: Bootwatch.bw-run
-PackageVersion: 0.1.2
+PackageVersion: 0.1.3
 PackageLocale: en-US
 Publisher: Bootwatch
 PublisherUrl: https://bootwatch.fun
@@ -15,7 +15,7 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: portable
-    InstallerUrl: https://github.com/BootW/bootwatch/releases/download/bw-run-v0.1.2/bw-run-windows-x86_64.exe
+    InstallerUrl: https://github.com/BootW/bootwatch/releases/download/bw-run-v0.1.3/bw-run-windows-x86_64.exe
     InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS
     Commands:
       - bw-run

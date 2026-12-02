@@ -81,6 +81,75 @@ pub fn query_hardware_inventory() -> HardwareInventory {
     }
 }
 
+/// Samples system-wide dedicated GPU VRAM usage (MiB) via standard Windows PDH
+/// (`\GPU Adapter Memory(*)\Dedicated Usage`) — zero DLL injection, no elevation required.
+#[cfg(windows)]
+fn sample_dedicated_vram_mb() -> u32 {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Performance::{
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+        PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_MORE_DATA,
+    };
+
+    unsafe {
+        let mut query = 0isize;
+        if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
+            return 0;
+        }
+
+        let path_utf16: Vec<u16> = "\\GPU Adapter Memory(*)\\Dedicated Usage\0"
+            .encode_utf16()
+            .collect();
+        let mut counter = 0isize;
+        if PdhAddEnglishCounterW(query, PCWSTR(path_utf16.as_ptr()), 0, &mut counter) != 0 {
+            let _ = PdhCloseQuery(query);
+            return 0;
+        }
+
+        if PdhCollectQueryData(query) != 0 {
+            let _ = PdhCloseQuery(query);
+            return 0;
+        }
+
+        let mut buf_size: u32 = 0;
+        let mut item_count: u32 = 0;
+        let status = PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_LARGE,
+            &mut buf_size,
+            &mut item_count,
+            None,
+        );
+
+        let mut max_bytes: u64 = 0;
+        if (status == PDH_MORE_DATA || status == 0) && buf_size > 0 && item_count > 0 {
+            let mut raw = vec![0u8; buf_size as usize];
+            let items_ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            if PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_LARGE,
+                &mut buf_size,
+                &mut item_count,
+                Some(items_ptr),
+            ) == 0
+            {
+                let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
+                for item in items {
+                    if item.FmtValue.CStatus == 0 {
+                        let val = item.FmtValue.Anonymous.largeValue;
+                        if val > 0 {
+                            max_bytes = max_bytes.max(val as u64);
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = PdhCloseQuery(query);
+        (max_bytes / (1024 * 1024)).min(u32::MAX as u64) as u32
+    }
+}
+
 #[cfg(windows)]
 pub fn sample_resources(vram_total_mb: u32, ram_total_mb: u32) -> ResourceSnapshot {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -97,8 +166,10 @@ pub fn sample_resources(vram_total_mb: u32, ram_total_mb: u32) -> ResourceSnapsh
         }
     }
 
+    let vram_used_mb = sample_dedicated_vram_mb();
+
     ResourceSnapshot {
-        vram_used_mb: 0,
+        vram_used_mb,
         vram_total_mb,
         ram_used_mb,
         ram_total_mb,
