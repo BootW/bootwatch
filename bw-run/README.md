@@ -56,6 +56,8 @@ Prints a single compact JSON summary object to `stdout` and exits with:
 - `12`: `timeout_warmup` — Exceeded `--max-total` during warmup
 - `13`: `crash_active` — Crashed during active gameplay after rendering frames
 
+For the complete CLI flag reference, environment variables, stdout JSON schema, `bootwatch-run-v1` REST upload flow, and GitHub Actions runner snippet, see **[`AGENTS.md`](./AGENTS.md)** (and [`https://bootwatch.fun/agent-proof.md`](https://bootwatch.fun/agent-proof.md)).
+
 ---
 
 ## Package Manager Manifests

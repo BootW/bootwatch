@@ -44,3 +44,4 @@ This repository also hosts [`bw-run`](./bw-run/), the MIT-licensed Rust CLI flig
   cargo build --release --locked
   ```
 - See [`bw-run/README.md`](./bw-run/README.md) for usage modes, audit guide (`src/scrub.rs`, `src/telemetry/win_presentmon.rs`), and winget/scoop manifests.
+- **AI Agents & CI Runners:** See [`AGENTS.md`](./AGENTS.md) and [`bw-run/AGENTS.md`](./bw-run/AGENTS.md) (plus [`https://bootwatch.fun/llms.txt`](https://bootwatch.fun/llms.txt) and [`https://bootwatch.fun/agent-proof.md`](https://bootwatch.fun/agent-proof.md)).
